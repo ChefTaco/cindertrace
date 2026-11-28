@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 /** Suite products whose audit Cindertrace pulls from `GET <api>/v1/audit/export`. */
-export const hiveAuditProductSchema = z.enum(['hivemem', 'hiveskills', 'ardentstudio', 'embermend']);
+export const hiveAuditProductSchema = z.enum(['hivemem', 'hiveskills', 'ardentstudio', 'embermend', 'proser']);
 export type HiveAuditProduct = z.infer<typeof hiveAuditProductSchema>;
 
 const optionalText = (max: number) => z.string().min(1).max(max).optional();
@@ -13,7 +13,7 @@ const MAX_DETAILS_BYTES = 4096;
  * are stripped so an additive product change does not stop collection.
  */
 export const hiveAuditRecordSchema = z.object({
-  id: z.string().regex(/^(hivemem|hiveskills|ardentstudio|embermend):audit:[A-Za-z0-9._:-]{1,200}$/),
+  id: z.string().regex(/^(hivemem|hiveskills|ardentstudio|embermend|proser):audit:[A-Za-z0-9._:-]{1,200}$/),
   product: hiveAuditProductSchema,
   occurredAt: z.string().datetime({ offset: true }),
   action: z.string().max(160).regex(/^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/),

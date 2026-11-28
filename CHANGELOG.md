@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Proser as a suite audit source. The collector accepts `proser` in `SECURITY_COLLECTOR_AUDIT_SOURCES_JSON` and pulls Proser Factory's HiveAuditRecord v1 export (`/api/v1/audit/export`, audience `proser`, scope `proser:audit:read`) like the other products; its records become `proser.<action>` events with the shared severity rules. `proser` is a new event source (confidence 0.9) and is in the collector's default `allowedSources` for new installations. Existing installations add `proser` to `allowedSources` in `SECURITY_FUSION_COLLECTOR_CREDENTIALS_JSON` before configuring the source. Needs a Proser release with the audit export.
+
 ### Fixed
 
 - Magnus inventory: a node Magnus leaves out of the export because it cannot safely target it (the new `skipped` list, reason `agent_tls_required` or `invalid_target`) is now recorded as skipped with its reason instead of looking gone, and the sync reports it. Before, `skipped` was dropped, every such node was quietly made ineligible, and the sync still looked fresh and successful, so a Magnus that lost its agent TLS configuration left no node eligible for containment with nothing to show for it. Skipped nodes stay ineligible for new actions (409 `TARGET_NOT_READY`, naming the reason); release of existing containment keeps working, and a node Magnus exports again is eligible on the next sync. A Magnus release without `skipped` works as before. See [inventory sync status](docs/INTEGRATIONS.md#inventory-sync-status).

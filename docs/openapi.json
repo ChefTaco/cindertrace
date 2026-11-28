@@ -94,7 +94,8 @@
                             "hivemem",
                             "hiveskills",
                             "ardentstudio",
-                            "embermend"
+                            "embermend",
+                            "proser"
                           ]
                         },
                         "sourceEventId": {
@@ -248,7 +249,8 @@
                         "hivemem",
                         "hiveskills",
                         "ardentstudio",
-                        "embermend"
+                        "embermend",
+                        "proser"
                       ]
                     },
                     "additionalProperties": {
@@ -366,7 +368,7 @@
                   },
                   "sources": {
                     "minItems": 1,
-                    "maxItems": 17,
+                    "maxItems": 18,
                     "type": "array",
                     "items": {
                       "type": "object",
@@ -390,7 +392,8 @@
                             "hivemem",
                             "hiveskills",
                             "ardentstudio",
-                            "embermend"
+                            "embermend",
+                            "proser"
                           ]
                         },
                         "status": {

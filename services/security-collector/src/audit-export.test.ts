@@ -82,11 +82,13 @@ describe("audit export configuration", () => {
           audience: "embermend",
           scope: "embermend:audit:read",
         },
+        { source: "proser", url: "https://proser.example.com/api/v1/audit/export", audience: "proser" },
       ]),
     })!;
     expect(sources.map((s) => [s.source, s.scope])).toEqual([
       ["hivemem", "hivemem:audit:read"],
       ["embermend", "embermend:audit:read"],
+      ["proser", "proser:audit:read"],
     ]);
     expect(sources[0]!.credentials).toEqual(credentials);
     expect(sources[1]!.credentials).toBe(sources[0]!.credentials);
@@ -248,6 +250,32 @@ describe("HiveAuditRecord mapping", () => {
     expect(completed.severity).toBe("low");
     expect(completed.attributes).not.toHaveProperty("embermendSignal");
     expect(auditRecordEvent(finding("medium")).attributes).not.toHaveProperty("embermendSignal");
+  });
+
+  it("maps a Proser record, including its policy and account actions", () => {
+    const proser = (n: number, action: string, overrides: Partial<HiveAuditRecord> = {}) =>
+      auditRecordEvent(record(n, {
+        id: `proser:audit:${n}`,
+        product: "proser",
+        action,
+        actor: { type: "user", id: "iam:writer", displayName: "Writer" },
+        target: { type: "book", id: "12" },
+        details: { storedAction: "update" },
+        ...overrides,
+      }));
+    const deleted = proser(1, "book.delete");
+    expect(securityFusionEventSchema.parse(deleted)).toEqual(deleted);
+    expect(deleted).toMatchObject({
+      source: "proser",
+      kind: "proser.book.delete",
+      severity: "medium",
+      summary: "Proser book.delete by user Writer on book 12",
+      entities: [{ type: "user", value: "iam:writer", label: "Writer" }],
+    });
+    expect(proser(2, "book.ai_policy_set").severity).toBe("high");
+    expect(proser(3, "account.sessions_revoke", { target: { type: "user", id: "4" } }).severity).toBe("medium");
+    const agent = proser(4, "book.plot_thread_mutation", { actor: { type: "service", id: "service:hermes-agent" } });
+    expect(agent.entities).toEqual([{ type: "service", value: "service:hermes-agent" }]);
   });
 
   it("maps a record to a valid event with agent entities from the subject", () => {

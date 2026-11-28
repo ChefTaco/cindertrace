@@ -21,6 +21,7 @@ export const securityFusionSourceSchema = z.enum([
   'hiveskills',
   'ardentstudio',
   'embermend',
+  'proser',
 ]);
 export const securityFusionSeveritySchema = z.enum(['info', 'low', 'medium', 'high', 'critical']);
 export const securityFusionEntityTypeSchema = z.enum(['user', 'host', 'device', 'ip', 'service', 'account', 'domain', 'agent']);
