@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Magnus inventory: a node Magnus leaves out of the export because it cannot safely target it (the new `skipped` list, reason `agent_tls_required` or `invalid_target`) is now recorded as skipped with its reason instead of looking gone, and the sync reports it. Before, `skipped` was dropped, every such node was quietly made ineligible, and the sync still looked fresh and successful, so a Magnus that lost its agent TLS configuration left no node eligible for containment with nothing to show for it. Skipped nodes stay ineligible for new actions (409 `TARGET_NOT_READY`, naming the reason); release of existing containment keeps working, and a node Magnus exports again is eligible on the next sync. A Magnus release without `skipped` works as before. See [inventory sync status](docs/INTEGRATIONS.md#inventory-sync-status).
+
+### Added
+
+- Inventory sync status. `GET /api/v1/security-fusion/inventory` (OPERATOR and ADMIN) reports `status` (`unconfigured`, `paused`, `pending`, `healthy`, `degraded` or `error`), a `message` such as `degraded: 2 nodes skipped (agent_tls_required: 2)`, the last attempt and success, counts by reason and the skipped nodes. `/overview` (also VIEWER) and `/summary` carry the same state without node names in a new, optional `inventory` field; existing fields are unchanged. When Magnus skips every node the sync is an `error`, not a success: the last success time does not move, a warning is logged and `security_fusion_inventory_sync_failures` grows. `/metrics` adds `security_fusion_inventory_degraded`, `_targets`, `_skipped_targets`, `_skipped_targets_by_reason{reason}`, `_sync_failures` and `_last_attempt_seconds`. An alert on `security_fusion_inventory_degraded` (or on `security_fusion_inventory_last_success_seconds` going stale) catches the lost agent TLS case. Additive migration `20261128000000_inventory_skipped_targets` (two nullable columns on `security_targets`); `npm run upgrade` applies it.
+
 ## [0.11.0] - 2026-11-28
 
 ### Changed

@@ -15,6 +15,7 @@ const reads = [
   "/lab/runs/id",
   "/lab/runs/id/comparison",
   "/source-registry",
+  "/inventory",
   "/events",
   "/entities",
   "/entities/id",

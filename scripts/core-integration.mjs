@@ -476,6 +476,56 @@ try {
     after = page.nextCursor;
   }
   assert.deepEqual(paged, full.data.map((event) => event.id));
+  // Magnus inventory against PostgreSQL: every node skipped (agent TLS lost), then recovery.
+  const { syncTargets, readyTarget } =
+    await import("../services/security-fusion/dist/services/targets.js");
+  process.env.MAGNUS_INVENTORY_URL = "https://magnus.example.com/api/v1/security-integration/inventory";
+  process.env.MAGNUS_INVENTORY_TOKEN = "fixture-inventory-token";
+  const inventoryNode = {
+    id: "fixture-node",
+    name: "Synthetic application",
+    hostname: "app-1.example.com",
+    baseUrl: "https://node.example.com:4100",
+    tags: "[]",
+    metadata: "{}",
+  };
+  let inventoryBody;
+  const fetchBeforeInventory = globalThis.fetch;
+  const warn = console.warn;
+  globalThis.fetch = async () => new Response(JSON.stringify(inventoryBody));
+  console.warn = () => {};
+  try {
+    const inventory = async (bearer = admin) => (await (await req("/inventory", "GET", undefined, bearer)).json()).data;
+    inventoryBody = { data: [inventoryNode] };
+    await syncTargets();
+    assert.equal((await inventory()).status, "healthy");
+    assert.equal((await readyTarget("fixture-node")).skippedReason, null);
+    inventoryBody = { data: [], skipped: [{ id: "fixture-node", name: "Synthetic application", reason: "agent_tls_required" }] };
+    await syncTargets();
+    const down = await inventory();
+    assert.equal(down.status, "error");
+    assert.equal(down.message, "degraded: all 1 node skipped (agent_tls_required: 1)");
+    assert.deepEqual(down.skipped, [{ id: "fixture-node", name: "Synthetic application", reason: "agent_tls_required", known: true }]);
+    assert.equal((await db.securityTarget.findUniqueOrThrow({ where: { id: "fixture-node" } })).skippedReason, "agent_tls_required");
+    await assert.rejects(readyTarget("fixture-node"), /Magnus skipped this target \(agent_tls_required\)/);
+    assert.equal((await readyTarget("fixture-node", true)).id, "fixture-node");
+    const viewerOverview = (await (await req("/overview", "GET", undefined, viewer)).json()).data;
+    assert.equal(viewerOverview.inventory.status, "error");
+    assert.equal(viewerOverview.inventory.skippedCount, 1);
+    assert.equal("skipped" in viewerOverview.inventory, false);
+    assert.equal((await req("/inventory", "GET", undefined, viewer)).status, 403);
+    inventoryBody = { data: [inventoryNode], skipped: [] };
+    await syncTargets();
+    assert.equal((await inventory()).status, "healthy");
+    const recovered = await readyTarget("fixture-node");
+    assert.equal(recovered.skippedReason, null);
+    assert.equal(recovered.skippedAt, null);
+  } finally {
+    globalThis.fetch = fetchBeforeInventory;
+    console.warn = warn;
+    delete process.env.MAGNUS_INVENTORY_URL;
+    delete process.env.MAGNUS_INVENTORY_TOKEN;
+  }
   console.log(
     JSON.stringify({
       standalone: true,
@@ -492,6 +542,7 @@ try {
       globalWritePausePreventsDispatch: true,
       restartVerificationRecovery: true,
       hiveEventFeed: true,
+      inventorySkippedDegraded: true,
     }),
   );
 } finally {

@@ -13,7 +13,16 @@ export const fusionEvidenceSchema=z.object({id,sourceLocator:text.optional(),sha
 const investigation=z.object({id,revision:z.number().int(),draft:securityFusionInvestigationDraftSchema,authorId:text,createdAt:time});
 const action=z.object({id,kind:text,status:text,createdAt:time,previewSha256:text.optional()});
 export const fusionCaseDetailSchema=z.object({case:fusionCaseSchema,events:z.array(fusionEventSchema),entities:z.array(fusionEntitySchema),evidence:z.array(fusionEvidenceSchema),investigations:z.array(investigation),actions:z.array(action),labRunId:text.nullable(),responseAvailable:z.boolean(),canApprove:z.boolean(),approvalMode:z.enum(['console','external'])});
-export const fusionOverviewSchema=z.object({generatedAt:time,openCases:z.array(fusionCaseSchema),sources:z.array(fusionSourceSchema),bySeverity:z.array(z.object({severity:text,_count:z.object({id:z.number().int()})}))});
+/**
+ * Magnus inventory sync state. status: unconfigured, paused (writes paused or rehearsal),
+ * pending (no sync finished since start), healthy, degraded (Magnus skipped some nodes)
+ * or error (the sync failed, or Magnus skipped every node). message reads like
+ * "degraded: 2 nodes skipped (agent_tls_required: 2)"; null when healthy.
+ */
+export const fusionInventoryStatusSchema=z.object({status:text,message:text.nullable(),lastAttemptAt:time.nullable(),lastSuccessAt:time.nullable(),lastError:text.nullable(),targetCount:z.number().int().nullable(),skippedCount:z.number().int(),skippedByReason:z.record(z.string(),z.number().int())});
+/** Skipped nodes stay ineligible for new containment actions; release still works. known: Cindertrace has a target record for it. */
+export const fusionInventorySchema=fusionInventoryStatusSchema.extend({skipped:z.array(z.object({id,name:text,reason:text,known:z.boolean()}))});
+export const fusionOverviewSchema=z.object({generatedAt:time,openCases:z.array(fusionCaseSchema),sources:z.array(fusionSourceSchema),bySeverity:z.array(z.object({severity:text,_count:z.object({id:z.number().int()})})),inventory:fusionInventoryStatusSchema.optional()});
 export const fusionPoliciesSchema=z.object({eventRetentionDays:z.number(),preservedEvidenceDays:z.number(),caseArchiveDays:z.number(),archiveGraceDays:z.number(),deletionReceiptDays:z.number(),perCaseCeilings:z.object({events:z.number(),entities:z.number(),relationships:z.number(),preservedEvidence:z.number(),preservedEvidenceBytes:z.number()}),approvalTtlMinutes:z.number(),allowedActions:z.array(text),deniedActions:z.array(text),isolation:z.object({defaultMinutes:z.number(),maximumMinutes:z.number(),defaultPolicy:text})});
 export const fusionAuditSchema=z.object({verification:z.object({state:text,legacyEntries:z.number(),totalEntries:z.number()}),events:z.array(z.object({id,timestamp:time,action:text,actorId:text,targetId:text,verificationState:text})),total:z.number()});
 export const securityAdminDecisionSchema=z.object({planSha256:z.string().regex(/^[a-f0-9]{64}$/),previewSha256:z.string().regex(/^[a-f0-9]{64}$/),confirmed:z.literal(true)}).strict();
@@ -27,6 +36,7 @@ export const securityBrowserRoutes:{method:string;path:string;response:z.ZodType
  {method:'GET',path:'/events',response:z.array(fusionEventSchema)},
  {method:'GET',path:'/entities',response:z.array(fusionEntitySchema)},
  {method:'GET',path:'/sources',response:z.array(fusionSourceSchema)},
+ {method:'GET',path:'/inventory',response:fusionInventorySchema},
  {method:'GET',path:'/source-registry',response:z.array(fusionCollectorSchema)},
  {method:'GET',path:'/evidence',response:z.array(fusionEvidenceSchema)},
  {method:'GET',path:'/policies',response:fusionPoliciesSchema},
@@ -83,3 +93,5 @@ export type FusionEvent=z.infer<typeof fusionEventSchema>;
 export type FusionEntity=z.infer<typeof fusionEntitySchema>;
 export type FusionSource=z.infer<typeof fusionSourceSchema>;
 export type FusionCollector=z.infer<typeof fusionCollectorSchema>;
+export type FusionInventoryStatus=z.infer<typeof fusionInventoryStatusSchema>;
+export type FusionInventory=z.infer<typeof fusionInventorySchema>;

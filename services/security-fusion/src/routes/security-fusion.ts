@@ -4,7 +4,7 @@ import { registerLabRoutes } from "./investigation-lab.js";
 import { decideAsAdmin } from "../services/approval-decisions.js";
 import { dispatchAvailable, responseConfigured } from "../config/runtime.js";
 import { ACTION_APPROVAL_TTL_MS, cancelSecurityFusionAction } from "../services/security-fusion-action-expiry.js";
-import { validateActionTarget } from "../services/targets.js";
+import { inventoryStatus, inventorySummary, validateActionTarget } from "../services/targets.js";
 import { createHmac, randomBytes } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
@@ -534,6 +534,8 @@ securityFusionRouter.get("/overview", async (c) => {
       ),
       sources: sources.map(serializeSourceState),
       bySeverity,
+      // Counts only: skipped node names are on /inventory, which needs case read access.
+      inventory: inventorySummary(),
     },
   });
 });
@@ -553,6 +555,11 @@ securityFusionRouter.get("/sources", async (c) => {
     }),
   });
 });
+
+// Magnus inventory sync: degraded or failed syncs and the nodes Magnus skipped.
+securityFusionRouter.get("/inventory", (c) =>
+  c.json({ success: true, data: inventoryStatus() }),
+);
 
 securityFusionRouter.get("/source-registry", async (c) => {
   const collectors = await getDb().securityFusionCollector.findMany({

@@ -208,9 +208,29 @@ export const securityInventoryTargetSchema = z.object({
   tags: z.string(),
   metadata: z.string(),
 });
+/** Reasons Magnus gives today for leaving a node out of the export. */
+export const SECURITY_INVENTORY_SKIP_REASONS = ["agent_tls_required", "invalid_target"] as const;
+/**
+ * A node Magnus could not safely target, listed by Magnus releases that no longer fail
+ * the whole export over one bad node. It stays ineligible for new containment actions. A reason Magnus adds later is accepted as a short identifier
+ * rather than failing the whole sync.
+ */
+export const securityInventorySkippedSchema = z.object({
+  id: z.string().min(1).max(1024),
+  name: z.string().max(1024),
+  reason: z.union([
+    z.enum(SECURITY_INVENTORY_SKIP_REASONS),
+    z.string().regex(/^[a-z][a-z0-9_]{0,63}$/u),
+  ]),
+});
 export const securityInventoryExportSchema = z.object({
   data: z.array(securityInventoryTargetSchema).max(10000),
+  /** Absent from Magnus releases before the skipped list existed. */
+  skipped: z.array(securityInventorySkippedSchema).max(10000).optional(),
 });
+export type SecurityInventorySkipped = z.infer<
+  typeof securityInventorySkippedSchema
+>;
 export type SecurityInventoryTarget = z.infer<
   typeof securityInventoryTargetSchema
 >;
