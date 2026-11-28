@@ -76,6 +76,12 @@ test('routes the API, static files and nothing else', async t => {
   assert.equal(ui.seen.at(-1).headers.cookie, undefined);
   assert.equal(ui.seen.at(-1).headers.authorization, undefined);
 
+  // Every HiveXUI static file reaches the UI, also ones a later HiveXUI adds (no path allowlist).
+  for (const path of ['/runtime.json', '/version.json', '/theme-boot.js', '/assets/index-x.js']) {
+    assert.equal((await send(g.origin, path)).status, 200, path);
+    assert.equal(ui.seen.at(-1).url, path);
+  }
+
   // Dot segments cannot climb out of the API prefix, and other API paths are not served.
   await send(g.origin, '/api/cindertrace/../../runtime.json');
   assert.equal(ui.seen.at(-1).url, '/runtime.json');
