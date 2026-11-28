@@ -13,10 +13,12 @@
 
 ### Changed
 
+- The standalone Compose `ui` service pins HiveXUI 0.16.0 (`ghcr.io/cheftaco/hivexui:0.16.0@sha256:5a9a7029cdff5fe145f5e9ecc0e3ca52367aacc3fafe6ec01706869d5ac8ef44`) instead of 0.12.1. Local mode keeps the same `ui/runtime.json` (`mode: "local"`, Cindertrace only); 0.16.0 also serves `/version.json`, and the gateway forwards every non-API path to `ui`, so HiveXUI's static files, including the `/theme-boot.js` a later HiveXUI adds, need no gateway change (a gateway test now covers them). The suite has no Cindertrace-side change: Hive pins its own HiveXUI.
 - `npm run verify` (and so CI) fails when a document names a version that is no longer current (`npm run check:doc-versions`): Cindertrace image tags, the HiveXUI release `docs/INSTALLATION.md` says the `ui` service pins (must match `compose.yaml`), links into a Hive suite release, and "Hive X.Y.Z pins …" claims, which name no version because the signed suite release manifest is their only source.
 
 ### Upgrade notes
 
+- `npm run upgrade` moves a Compose installation's `ui` to HiveXUI 0.16.0 with the rest of the release, as for earlier pins (pulled before the downtime; the dry run reports `ui: updated`). A `ui` on an image other than `ghcr.io/cheftaco/hivexui` (a mirror or own build) keeps it (`kept-custom`). A rollback starts `ui` on its previous image.
 - This release adds one additive migration, `20261128000000_inventory_skipped_targets` (two nullable columns, `skippedReason` and `skippedAt`, on `security_targets`). `npm run upgrade` applies it. **A Hive suite upgrade to a release that pins this Cindertrace needs `--allow-migrations`**: the suite's preflight runs Cindertrace's `--verify-current`, which fails on any pending migration. The schema profile stays `cindertrace-v2`.
 - Rolling back to 0.11.0 code is safe for the running API. 0.11.0 never reads or writes the two columns, and both are nullable. Checked: 0.11.0's core integration suite passes against a database migrated by this release, and its migration command applies nothing there. Three caveats:
   - 0.11.0's `apply-migrations.mjs --verify-current` refuses the extra migration row ("Migration history is incomplete or contains unknown records"). After a Hive code-only rollback (which runs no schema verifier), upgrade forward to a release with this migration, not to another suite release that still pins Cindertrace 0.11.0.
