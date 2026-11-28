@@ -52,9 +52,9 @@ services:
   # HiveXUI in local mode: Cindertrace pages only, signed in by the API's own local sign-in.
   # Static files only; it is reached through the gateway and has no published port.
   ui:
-    # HiveXUI 0.12.1, pinned by digest. `npm run upgrade` moves an installation to the image a
+    # HiveXUI 0.16.0, pinned by digest. `npm run upgrade` moves an installation to the image a
     # release pins here (recorded as CINDERTRACE_UI_IMAGE in .env).
-    image: '${CINDERTRACE_UI_IMAGE:-ghcr.io/cheftaco/hivexui:0.12.1@sha256:4d2eadad9cd9fa01650518feeccaf3351e98390bc90fca2bd35b9239e41061ec}'
+    image: '${CINDERTRACE_UI_IMAGE:-ghcr.io/cheftaco/hivexui:0.16.0@sha256:5a9a7029cdff5fe145f5e9ecc0e3ca52367aacc3fafe6ec01706869d5ac8ef44}'
     user: '101:101'
     restart: unless-stopped
     read_only: true
