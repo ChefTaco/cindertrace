@@ -275,6 +275,40 @@ export function findingSeverity(record: HiveAuditRecord): SecurityFusionSeverity
     : undefined;
 }
 
+const EMBERMEND_FINDING_ACTIONS = new Set(["finding.observed", "finding.recurred"]);
+const EMBERMEND_EXECUTION_ACTIONS = new Set(["execution.receipt", "execution.reconciled"]);
+
+/**
+ * The Embermend records Cindertrace treats as security signals on a Magnus node:
+ * - `vulnerable-host`: a finding observed or recurring at `high` or `critical`;
+ * - `execution-failed` / `execution-unknown`: an execution (or its reconciliation) whose effect
+ *   failed or is unknown. Embermend reports both as outcome `failure`; `details.state` tells
+ *   them apart. An unknown effect stays unknown until Embermend reconciles it.
+ * Undefined for every other record, and for any record that names no valid node.
+ */
+export type EmbermendSignal = "vulnerable-host" | "execution-failed" | "execution-unknown";
+export function embermendSignal(record: HiveAuditRecord): EmbermendSignal | undefined {
+  if (record.product !== "embermend" || !valid(magnusNodeIdSchema, record.subject?.nodeId)) return undefined;
+  if (EMBERMEND_FINDING_ACTIONS.has(record.action)) {
+    const severity = findingSeverity(record);
+    return severity === "high" || severity === "critical" ? "vulnerable-host" : undefined;
+  }
+  if (EMBERMEND_EXECUTION_ACTIONS.has(record.action) && record.outcome === "failure") {
+    const state = record.details["state"];
+    return state === "failed" ? "execution-failed" : state === "unknown" ? "execution-unknown" : undefined;
+  }
+  return undefined;
+}
+
+function embermendSummary(record: HiveAuditRecord, signal: EmbermendSignal, nodeId: string): string {
+  const id = record.target?.id ? ` ${record.target.id}` : "";
+  if (signal === "vulnerable-host")
+    return `Embermend ${findingSeverity(record)} finding${id} ${record.action === "finding.recurred" ? "recurred" : "observed"} on node ${nodeId}`;
+  return signal === "execution-failed"
+    ? `Embermend execution${id} on node ${nodeId} failed`
+    : `Embermend execution${id} on node ${nodeId} has an unknown effect and needs reconciliation`;
+}
+
 /** Map one HiveAuditRecord v1 to a Cindertrace event. */
 export function auditRecordEvent(record: HiveAuditRecord): SecurityFusionEvent {
   const source = record.product;
@@ -303,6 +337,7 @@ export function auditRecordEvent(record: HiveAuditRecord): SecurityFusionEvent {
   else if (subjectAgentRef) addAgent(agentEntityValue.agentRef(subjectAgentRef));
   // Embermend names the Magnus node a finding was observed on or an execution ran on.
   if (source === "embermend" && subjectNodeId) entities.push({ type: "host", value: subjectNodeId });
+  const signal = embermendSignal(record);
   const actorName = label ?? record.actor.id;
   const target =
     record.target?.type || record.target?.id
@@ -315,11 +350,15 @@ export function auditRecordEvent(record: HiveAuditRecord): SecurityFusionEvent {
     sourceEventId: record.id,
     kind: `${source}.${record.action}`.slice(0, 160),
     observedAt: new Date(record.occurredAt).toISOString(),
-    severity: findingSeverity(record) ?? auditSeverity(record.action, record.outcome),
+    // A failed or unknown execution on a managed node is high, like a high finding.
+    severity: signal === "execution-failed" || signal === "execution-unknown"
+      ? "high"
+      : findingSeverity(record) ?? auditSeverity(record.action, record.outcome),
     confidence: 0.9,
-    summary:
-      `${productLabel[source]} ${record.action} by ${record.actor.type} ${actorName}${target}` +
-      (record.outcome === "failure" ? " failed" : ""),
+    summary: signal && subjectNodeId
+      ? embermendSummary(record, signal, subjectNodeId)
+      : `${productLabel[source]} ${record.action} by ${record.actor.type} ${actorName}${target}` +
+        (record.outcome === "failure" ? " failed" : ""),
     entities,
     attributes: {
       auditSchema: "HiveAuditRecord/v1",
@@ -332,6 +371,8 @@ export function auditRecordEvent(record: HiveAuditRecord): SecurityFusionEvent {
       ...(subjectActorId ? { actorId: subjectActorId } : {}),
       ...(subjectAgentRef ? { agentRef: subjectAgentRef } : {}),
       ...(subjectNodeId ? { nodeId: subjectNodeId } : {}),
+      // Read by the API's correlation: these signals open or join a case keyed by the node.
+      ...(signal ? { embermendSignal: signal } : {}),
       details: record.details,
     },
     evidence: [{ sourceLocator: record.id, mediaType: "application/json" }],

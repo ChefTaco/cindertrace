@@ -8,6 +8,7 @@ import {
   OathweaveTokenCache,
   auditRecordEvent,
   auditSeverity,
+  embermendSignal,
   oathweaveTokenUrl,
   pollAuditSource,
   readAuditExportConfig,
@@ -199,6 +200,51 @@ describe("HiveAuditRecord mapping", () => {
     const other = auditRecordEvent(record(10, { details: { severity: "critical" }, subject: { nodeId: "node-a" } }));
     expect(other.severity).not.toBe("critical");
     expect(other.entities).not.toContainEqual({ type: "host", value: "node-a" });
+  });
+
+  it("marks high findings and failed or unknown executions as Embermend security signals on their node", () => {
+    const embermend = (n: number, overrides: Partial<HiveAuditRecord>) =>
+      record(n, {
+        id: `embermend:audit:${n}`,
+        product: "embermend",
+        actor: { type: "user", id: "operator-1" },
+        subject: { nodeId: "node-a" },
+        ...overrides,
+      });
+    const finding = (severity: string, action = "finding.observed") =>
+      embermend(20, { action, target: { type: "finding", id: "finding-1" }, details: { severity, kind: "vulnerability" } });
+    const execution = (state: string, action = "execution.receipt") =>
+      embermend(21, { action, outcome: state === "failed" || state === "unknown" ? "failure" : "success", target: { type: "execution", id: "op-1" }, details: { state } });
+
+    expect(embermendSignal(finding("critical"))).toBe("vulnerable-host");
+    expect(embermendSignal(finding("high", "finding.recurred"))).toBe("vulnerable-host");
+    expect(embermendSignal(finding("medium"))).toBeUndefined();
+    expect(embermendSignal(execution("failed"))).toBe("execution-failed");
+    expect(embermendSignal(execution("unknown", "execution.reconciled"))).toBe("execution-unknown");
+    expect(embermendSignal(execution("completed"))).toBeUndefined();
+    // No node, an invalid node or another product: no signal.
+    expect(embermendSignal({ ...finding("critical"), subject: undefined })).toBeUndefined();
+    expect(embermendSignal({ ...execution("failed"), subject: { nodeId: "bad node" } })).toBeUndefined();
+    expect(embermendSignal({ ...execution("failed"), product: "hivemem", id: "hivemem:audit:21" })).toBeUndefined();
+
+    const vulnerable = securityFusionEventSchema.parse(auditRecordEvent(finding("high")));
+    expect(vulnerable).toMatchObject({
+      kind: "embermend.finding.observed",
+      severity: "high",
+      summary: "Embermend high finding finding-1 observed on node node-a",
+      attributes: { embermendSignal: "vulnerable-host", nodeId: "node-a" },
+    });
+    expect(vulnerable.entities).toEqual([{ type: "user", value: "operator-1" }, { type: "host", value: "node-a" }]);
+    const failed = securityFusionEventSchema.parse(auditRecordEvent(execution("failed")));
+    expect(failed).toMatchObject({ severity: "high", summary: "Embermend execution op-1 on node node-a failed", attributes: { embermendSignal: "execution-failed" } });
+    const unknown = auditRecordEvent(execution("unknown"));
+    expect(unknown).toMatchObject({ severity: "high", attributes: { embermendSignal: "execution-unknown" } });
+    expect(unknown.summary).toContain("unknown effect and needs reconciliation");
+    // Other Embermend records keep the documented mapping and carry no signal.
+    const completed = auditRecordEvent(execution("completed"));
+    expect(completed.severity).toBe("low");
+    expect(completed.attributes).not.toHaveProperty("embermendSignal");
+    expect(auditRecordEvent(finding("medium")).attributes).not.toHaveProperty("embermendSignal");
   });
 
   it("maps a record to a valid event with agent entities from the subject", () => {

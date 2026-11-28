@@ -131,6 +131,45 @@ observed on or an execution ran on) also attaches a `host` entity with that node
 event correlates with the host's other events. Embermend reports an execution whose effect
 is failed or unknown as outcome `failure`, which raises its severity as above.
 
+### Embermend security signals
+
+Three kinds of Embermend record that name a valid node are security signals. The collector
+marks each with the attribute `embermendSignal`:
+
+| Record | `embermendSignal` | Severity | Case family |
+|---|---|---|---|
+| `finding.observed` or `finding.recurred` with `details.severity` `high` or `critical` | `vulnerable-host` | the finding's | `host-vulnerability` |
+| `execution.receipt` or `execution.reconciled`, outcome `failure`, `details.state` `failed` | `execution-failed` | `high` | `remediation-failure` |
+| the same with `details.state` `unknown` | `execution-unknown` | `high` | `remediation-failure` |
+
+The summary names the finding or execution and the node, for example `Embermend critical
+finding <id> observed on node <nodeId>` or `Embermend execution <id> on node <nodeId> has an
+unknown effect and needs reconciliation`. An unknown effect is never replayed: an operator
+reconciles the original job in Embermend, and the execution's later `execution.reconciled`
+record shows its observed state.
+
+A signal opens or joins a case anchored on the node's `host` entity in the network and
+endpoint domain, the same domain as Wazuh, IDS, DNS, flow and Magnus health cases. The
+operator or service on the record is a case entity too, so the case shows up when you
+filter cases by that user or service. A medium or low finding, a completed execution, or a
+record with no node opens no case. Any other Embermend record opens a case only at `high` or
+above (`security-observation`). Its action name is not matched against the keyword families,
+so `plan.policy_authorized` is not credential abuse.
+
+### Host aliases from the Magnus inventory
+
+Sources name one machine differently: Embermend and Magnus by node ID, Wazuh and Tailscale
+by host name, network sources by address. When a case's anchor is a `host` or `ip` entity
+that matches exactly one current node in the Magnus inventory (by node ID, name or host
+name, ignoring case, or by the address in its agent URL), Cindertrace also looks for an
+open case of the same domain under that node's other names. A Wazuh alert on
+`web-1.example.com`, an Embermend finding on its node ID and an IDS alert on its address
+therefore join one case. A new case is still keyed by the event's own anchor. Anchors that
+match no node, or more than one (a reused host name or address), keep only their own key,
+and a node Magnus removed or skipped (its inventory row is a tombstone) is not used. Stored events, entities and case
+fingerprints are never rewritten. This needs Magnus inventory (`MAGNUS_INVENTORY_URL`);
+without it, cases are keyed exactly as before.
+
 ### Poll status
 
 Each source's status report also carries what its latest poll read. `GET /sources`

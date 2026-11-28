@@ -36,6 +36,7 @@ import {
   upsertAgentEntity,
   type AgentIdentity,
 } from "./agent-entities.js";
+import { inventoryAnchorKeys } from "./host-aliases.js";
 
 const severityRank: Record<string, number> = {
   info: 0,
@@ -165,6 +166,7 @@ export function correlationFamily(
   const kind = event.kind.toLowerCase();
   if (uiSource(event.source) && kind !== "auth.login_failed.threshold")
     return null;
+  if (event.source === "embermend") return embermendFamily(event);
   if (
     (event.source === "hive" ||
       ["chattermost", "mattermost"].includes(event.source)) &&
@@ -203,6 +205,24 @@ export function correlationFamily(
   return rank(event.severity) >= rank("high") ? "security-observation" : null;
 }
 
+/**
+ * Embermend's security signals, set by the collector from its audit export: a high or critical
+ * finding opens or joins a `host-vulnerability` case and a failed or unknown execution a
+ * `remediation-failure` case, both keyed by the Magnus node (the event's host entity) in the
+ * network/endpoint domain, so they join the host's Wazuh, IDS and Magnus evidence. Any other
+ * Embermend record opens a case only at high severity; its action names (for example
+ * `plan.policy_authorized`) never select a keyword family.
+ */
+function embermendFamily(event: SecurityFusionEvent): string | null {
+  const signal = event.attributes["embermendSignal"];
+  const named = event.entities.some((entity) => entity.type === "host");
+  if (signal === "vulnerable-host" && named && rank(event.severity) >= rank("high"))
+    return "host-vulnerability";
+  if ((signal === "execution-failed" || signal === "execution-unknown") && named)
+    return "remediation-failure";
+  return rank(event.severity) >= rank("high") ? "security-observation" : null;
+}
+
 function investigationFor(family: string): {
   checks: string[];
   evidence: string[];
@@ -217,6 +237,24 @@ function investigationFor(family: string): {
         "Verify the affected account and source identity.",
         "Compare Hive and ChatterMost sessions with Tailscale device ownership.",
         "Review nearby Wazuh authentication findings.",
+      ],
+      evidence: commonEvidence,
+    };
+  if (family === "host-vulnerability")
+    return {
+      checks: [
+        "Open the finding in Embermend and confirm the affected package, service or image on the node.",
+        "Review the node's Wazuh, IDS and flow evidence in this case for signs of exploitation.",
+        "Follow the Embermend recommendation; a finding closes only after independent reassessment.",
+      ],
+      evidence: commonEvidence,
+    };
+  if (family === "remediation-failure")
+    return {
+      checks: [
+        "Open the execution in Embermend: a failed effect needs a new plan, an unknown one reconciliation first.",
+        "Never replay an unknown execution; an operator reconciles the original job in Embermend.",
+        "Check the node's health and recent Magnus operations before further changes.",
       ],
       evidence: commonEvidence,
     };
@@ -404,16 +442,17 @@ async function correlate(
   );
   if (!family) return null;
   const anchor = correlationAnchor(event.entities);
-  const anchorAliases = anchor
-    ? entityInterpretations(
-        anchor.type,
-        canonicalEntity(anchor.type, anchor.value),
-      )
+  // A host or address anchor also finds an open case under the node's other inventory names.
+  const anchorKeys = anchor
+    ? ["host", "ip"].includes(anchor.type)
+      ? await inventoryAnchorKeys(anchor.type, canonicalEntity(anchor.type, anchor.value))
+      : entityInterpretations(
+          anchor.type,
+          canonicalEntity(anchor.type, anchor.value),
+        ).map((value) => `${anchor.type}:${value}`)
     : sourceInterpretations(event.source);
-  const fingerprints = anchorAliases.map((value) =>
-    sha256(
-      `${caseDomain(family)}|${anchor ? `${anchor.type}:${value}` : value}`,
-    ),
+  const fingerprints = anchorKeys.map((key) =>
+    sha256(`${caseDomain(family)}|${key}`),
   );
   const guidance = investigationFor(family);
   const trustAdjusted = Math.min(
@@ -636,6 +675,7 @@ export async function ingestSecurityFusionBatch(
   caseIds: string[];
 }> {
   const db = getDb();
+  // Version 2: Embermend families and inventory host aliases. Version 1's row stays as recorded.
   const definition = canonicalJson({
     families: [
       "credential-abuse",
@@ -644,17 +684,20 @@ export async function ingestSecurityFusionBatch(
       "endpoint-integrity",
       "tailnet-access",
       "cross-service-authentication",
+      "host-vulnerability",
+      "remediation-failure",
+      "security-observation",
     ],
     windowMinutes: 15,
-    fingerprint: "family+canonical-anchor",
+    fingerprint: "family-domain+canonical-anchor+inventory-host-aliases",
   });
   await db.securityFusionRuleVersion.upsert({
     where: {
-      ruleId_version: { ruleId: "builtin-security-fusion", version: 1 },
+      ruleId_version: { ruleId: "builtin-security-fusion", version: 2 },
     },
     create: {
       ruleId: "builtin-security-fusion",
-      version: 1,
+      version: 2,
       definitionJson: definition,
       sha256: sha256(definition),
     },
