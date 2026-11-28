@@ -63,6 +63,7 @@ const sourceTrust: Record<string, number> = {
   hiveskills: 0.9,
   ardentstudio: 0.9,
   embermend: 0.9,
+  proser: 0.9,
 };
 
 const MAGNUS_SOURCE_STATE_TOUCH_INTERVAL_MS = 60_000;

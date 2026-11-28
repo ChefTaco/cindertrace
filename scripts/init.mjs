@@ -93,6 +93,7 @@ const env = {
         "hiveskills",
         "ardentstudio",
         "embermend",
+        "proser",
       ],
     },
   }),

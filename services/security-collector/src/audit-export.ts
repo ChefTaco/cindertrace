@@ -217,6 +217,7 @@ const productLabel: Record<HiveAuditProduct, string> = {
   hiveskills: "HiveSkills",
   ardentstudio: "ArdentStudio",
   embermend: "Embermend",
+  proser: "Proser",
 };
 
 const CREDENTIAL_TERMS = new Set([

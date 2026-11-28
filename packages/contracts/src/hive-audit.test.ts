@@ -14,7 +14,7 @@ const record = {
 };
 
 it('adds the suite audit sources', () => {
-  for (const source of ['hivemem', 'hiveskills', 'ardentstudio', 'embermend'])
+  for (const source of ['hivemem', 'hiveskills', 'ardentstudio', 'embermend', 'proser'])
     expect(securityFusionSourceSchema.parse(source)).toBe(source);
 });
 

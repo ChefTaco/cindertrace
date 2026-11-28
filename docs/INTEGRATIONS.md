@@ -60,10 +60,10 @@ checksums, and signed payloads are never rewritten for branding.
 
 ## Suite product audit
 
-The collector pulls HiveAuditRecord v1 from HiveMem, HiveSkills, ArdentStudio and
-Embermend through each product's `GET <api>/v1/audit/export?after=<cursor>&limit=200`
-and ingests it under the sources `hivemem`, `hiveskills`, `ardentstudio` and
-`embermend`. Add those sources to the collector's `allowedSources` in
+The collector pulls HiveAuditRecord v1 from HiveMem, HiveSkills, ArdentStudio,
+Embermend and Proser through each product's `GET <api>/v1/audit/export?after=<cursor>&limit=200`
+and ingests it under the sources `hivemem`, `hiveskills`, `ardentstudio`,
+`embermend` and `proser`. Add those sources to the collector's `allowedSources` in
 `SECURITY_FUSION_COLLECTOR_CREDENTIALS_JSON`; a configured source outside the
 collector's admission stops polling at startup.
 
@@ -72,7 +72,8 @@ Configure the products with `SECURITY_COLLECTOR_AUDIT_SOURCES_JSON`, a JSON list
 ```json
 [
   {"source": "hivemem", "url": "https://hivemem.internal.example/v1/audit/export", "audience": "hivemem"},
-  {"source": "embermend", "url": "https://embermend.internal.example/api/v1/audit/export", "audience": "embermend", "scope": "embermend:audit:read"}
+  {"source": "embermend", "url": "https://embermend.internal.example/api/v1/audit/export", "audience": "embermend", "scope": "embermend:audit:read"},
+  {"source": "proser", "url": "https://proser-factory.internal.example/api/v1/audit/export", "audience": "proser"}
 ]
 ```
 
