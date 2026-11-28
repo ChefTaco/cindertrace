@@ -406,6 +406,11 @@ model SecurityTarget {
  tags String
  metadata String
  syncedAt DateTime
+ /// Set while Magnus lists this node as skipped (agent_tls_required, invalid_target, ...):
+ /// the node stays ineligible for new actions but is not gone. Null when exported or gone.
+ skippedReason String?
+ /// The last inventory sync that reported the node skipped.
+ skippedAt DateTime?
  @@map("security_targets")
 }
 model SecurityExecution {

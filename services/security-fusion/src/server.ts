@@ -12,6 +12,7 @@ import { bodyLimitMiddleware } from "./middleware/body-limit.js";
 import { tokenMatches } from "./middleware/auth.js";
 import { getDb } from "./db/index.js";
 import { backupStaleness, renderMetrics } from "./routes/metrics.js";
+import { inventoryStatus, inventorySummary } from "./services/targets.js";
 import type { AppVariables } from "./types/index.js";
 import { oathweaveBrowserRouter } from './browser-auth/oathweave-routes.js';
 import { browserAuthRouter } from './browser-auth/routes.js';
@@ -78,6 +79,9 @@ app.get("/metrics", async (c) => {
     .join("\n");
   extra += "\n" + sources.filter(s => s.lastEventAt).map(s => `security_fusion_source_last_event_seconds{source="${s.source}"} ${s.lastEventAt!.getTime()/1000}`).join("\n");
   extra += `\nsecurity_fusion_unknown_actions ${await getDb().securityFusionAction.count({ where: { status: "unknown" } })}`;
+  // Reasons are folded into the known set plus "other", so this is at most a few series.
+  for (const [reason, count] of Object.entries(inventoryStatus().skippedByReason))
+    extra += `\nsecurity_fusion_inventory_skipped_targets_by_reason{reason="${reason}"} ${count}`;
   try {
     const status = JSON.parse(
       await readFile(
@@ -124,6 +128,7 @@ app.get("/api/v1/security-fusion/summary", async (c) => {
     data: {
       generatedAt: new Date().toISOString(),
       bySeverity,
+      inventory: inventorySummary(),
       sources: sources.map((s) => ({
         ...s,
         status:

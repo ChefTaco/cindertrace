@@ -20,6 +20,11 @@ correlate: a case or entity that gains activity while a client is paging jumps t
 page and is not repeated on the later ones. Start again from the first page to see such rows
 in their new place; nothing is lost, and the next refresh shows them first.
 
+`/inventory` reports the Magnus inventory sync, and `/overview` carries the same state
+without node names as an optional `inventory` field; see
+[inventory sync status](INTEGRATIONS.md#inventory-sync-status). A client vendoring an
+older contract keeps working: the field is optional and the route is new.
+
 After committing a reviewed change, run `npm run contracts:browser -- --output
 NEW_DIRECTORY` to export the exact immutable public contract blobs and their
 SHA-256 provenance. The artifact holds `index.ts`, `lab.ts`, `browser-auth.ts`,

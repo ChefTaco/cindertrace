@@ -192,6 +192,64 @@ Inventory uses `MAGNUS_INVENTORY_URL` and `MAGNUS_INVENTORY_TOKEN`. Set
 remain purpose-scoped; point Magnus's existing external-security configuration
 at Cindertrace.
 
+### Inventory sync status
+
+The API reads the Magnus inventory every minute. A node must have a fresh record
+(synced in the last 24 hours) before it can receive a new containment action; a
+node that drops out of the inventory keeps its record so its existing containment
+can still be released.
+
+Newer Magnus releases leave out of `data` the nodes they cannot safely target and
+list them in `skipped` (`{ id, name, reason }`, reason `agent_tls_required` when the
+node's agent URL is not HTTPS, or `invalid_target`). Cindertrace keeps such a node's
+record with its reason (`skippedReason`, `skippedAt`) and never makes it eligible for
+new actions: those answer 409 `TARGET_NOT_READY` ("Magnus skipped this target
+(agent_tls_required) ..."). Release of existing containment keeps working. A node
+Magnus exports again is eligible again on the next sync. A Magnus release without
+`skipped` works as before.
+
+The sync state is reported, not hidden behind a fresh timestamp:
+
+| `status` | Meaning |
+|---|---|
+| `unconfigured` | `MAGNUS_INVENTORY_URL` is not set |
+| `paused` | security writes are paused or the API is a rehearsal copy; no sync runs |
+| `pending` | no sync has finished since the API started |
+| `healthy` | every node Magnus knows was exported |
+| `degraded` | Magnus skipped some nodes; `message` reads `degraded: 2 nodes skipped (agent_tls_required: 2)` |
+| `error` | the sync failed (`lastError`, a fixed message such as `inventory HTTP 503`), or Magnus skipped every node (`degraded: all 3 nodes skipped (agent_tls_required: 3)`, `lastError` `no targetable nodes`) |
+
+When every node is skipped the sync counts as failed: `lastSuccessAt` and
+`security_fusion_inventory_last_success_seconds` do not move, and
+`security_fusion_inventory_sync_failures` grows. Skipped nodes are logged as a
+warning on each sync. Where to read it:
+
+- `GET /api/v1/security-fusion/inventory` (OPERATOR and ADMIN): the state above
+  with `targetCount`, `skippedCount`, `skippedByReason` and the skipped nodes
+  (`{ id, name, reason, known }`, at most 500; `known` is whether Cindertrace has a
+  record of the node).
+- `/overview` (also VIEWER) and the token-scoped `/summary`: an `inventory` field
+  with the same state and counts, without node names.
+- `/metrics`: `security_fusion_inventory_degraded` (1 unless the last sync was
+  healthy), `security_fusion_inventory_targets`,
+  `security_fusion_inventory_skipped_targets`,
+  `security_fusion_inventory_skipped_targets_by_reason{reason="..."}`,
+  `security_fusion_inventory_sync_failures`,
+  `security_fusion_inventory_last_attempt_seconds` and
+  `security_fusion_inventory_last_success_seconds`.
+
+Skip reasons are grouped as `agent_tls_required`, `invalid_target` and `other` in
+`skippedByReason`, `message`, the log and the metric series, so their number stays
+bounded; `message` is at most 300 characters. Each node on `/inventory` keeps its own
+reason. When a sync fails after nodes were skipped, nothing changes in the target
+records, and every view keeps reporting the skipped nodes read back from the
+database: `message` reads `inventory HTTP 503; last known: degraded: 1 node skipped
+(agent_tls_required: 1)`.
+
+The state is the API process's own last sync; after a restart it is `pending`
+until the first sync, which runs at startup. A failed first sync still reports the
+skipped nodes recorded in the database.
+
 ### Agent entities
 
 The `agent` entity type identifies an agent. Its canonical value is
