@@ -238,8 +238,17 @@ warning on each sync. Where to read it:
   `security_fusion_inventory_last_attempt_seconds` and
   `security_fusion_inventory_last_success_seconds`.
 
+Skip reasons are grouped as `agent_tls_required`, `invalid_target` and `other` in
+`skippedByReason`, `message`, the log and the metric series, so their number stays
+bounded; `message` is at most 300 characters. Each node on `/inventory` keeps its own
+reason. When a sync fails after nodes were skipped, nothing changes in the target
+records, and every view keeps reporting the skipped nodes read back from the
+database: `message` reads `inventory HTTP 503; last known: degraded: 1 node skipped
+(agent_tls_required: 1)`.
+
 The state is the API process's own last sync; after a restart it is `pending`
-until the first sync, which runs at startup.
+until the first sync, which runs at startup. A failed first sync still reports the
+skipped nodes recorded in the database.
 
 ### Agent entities
 

@@ -79,6 +79,7 @@ app.get("/metrics", async (c) => {
     .join("\n");
   extra += "\n" + sources.filter(s => s.lastEventAt).map(s => `security_fusion_source_last_event_seconds{source="${s.source}"} ${s.lastEventAt!.getTime()/1000}`).join("\n");
   extra += `\nsecurity_fusion_unknown_actions ${await getDb().securityFusionAction.count({ where: { status: "unknown" } })}`;
+  // Reasons are folded into the known set plus "other", so this is at most a few series.
   for (const [reason, count] of Object.entries(inventoryStatus().skippedByReason))
     extra += `\nsecurity_fusion_inventory_skipped_targets_by_reason{reason="${reason}"} ${count}`;
   try {

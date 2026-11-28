@@ -2,6 +2,7 @@ import { isRehearsal, securityWritesEnabled } from "../config/rehearsal.js";
 import { magnusRequest } from "@cindertrace/integrations";
 import { responseConfigured } from "../config/runtime.js";
 import {
+  SECURITY_INVENTORY_SKIP_REASONS,
   securityInventoryExportSchema,
   type SecurityInventorySkipped,
 } from "@cindertrace/contracts";
@@ -15,6 +16,8 @@ type InventoryState = {
   lastAttemptAt: Date | null;
   lastSuccessAt: Date | null;
   lastError: string | null;
+  /** The last attempt failed before Magnus's answer could be applied. */
+  syncFailed: boolean;
   targetCount: number | null;
   skipped: Array<SecurityInventorySkipped & { known: boolean }>;
 };
@@ -24,6 +27,7 @@ const initialState = (): InventoryState => ({
   lastAttemptAt: null,
   lastSuccessAt: null,
   lastError: null,
+  syncFailed: false,
   targetCount: null,
   skipped: [],
 });
@@ -35,19 +39,36 @@ export function resetInventoryState(): void {
   inventory = initialState();
 }
 
+const MESSAGE_MAX = 300;
+const knownReasons: ReadonlySet<string> = new Set(SECURITY_INVENTORY_SKIP_REASONS);
+/**
+ * Reasons outside the known set count as "other" in counts, messages, logs and metrics,
+ * so a Magnus answer cannot create unbounded series or messages. /inventory keeps each
+ * node's own (length-capped) reason.
+ */
+export function reasonBucket(reason: string): string {
+  return knownReasons.has(reason) ? reason : "other";
+}
 function countByReason(skipped: Array<{ reason: string }>): Record<string, number> {
   const counts: Record<string, number> = {};
-  for (const item of skipped) counts[item.reason] = (counts[item.reason] ?? 0) + 1;
+  for (const item of skipped) {
+    const bucket = reasonBucket(item.reason);
+    counts[bucket] = (counts[bucket] ?? 0) + 1;
+  }
   return Object.fromEntries(Object.entries(counts).sort(([a], [b]) => a.localeCompare(b)));
 }
 
 /** "degraded: 2 nodes skipped (agent_tls_required: 2)"; "all" when no node was exported. */
-export function skippedMessage(skipped: Array<{ reason: string }>, exported: number): string {
+/** exported: nodes in the same answer; null when unknown (a failed first sync after a restart). */
+export function skippedMessage(skipped: Array<{ reason: string }>, exported: number | null): string {
   const reasons = Object.entries(countByReason(skipped))
     .map(([reason, count]) => `${reason}: ${count}`)
     .join(", ");
   const n = skipped.length;
-  return `degraded: ${exported === 0 ? "all " : ""}${n} node${n === 1 ? "" : "s"} skipped (${reasons})`;
+  return capped(`degraded: ${exported === 0 ? "all " : ""}${n} node${n === 1 ? "" : "s"} skipped (${reasons})`);
+}
+function capped(text: string): string {
+  return text.length > MESSAGE_MAX ? text.slice(0, MESSAGE_MAX - 3) + "..." : text;
 }
 
 /**
@@ -62,12 +83,15 @@ export function inventoryStatus(env: NodeJS.ProcessEnv = process.env) {
   const skippedByReason = countByReason(state.skipped);
   return {
     status,
-    message:
-      state.skipped.length > 0
-        ? skippedMessage(state.skipped, state.targetCount ?? 0)
-        : status === "error"
-          ? state.lastError
-          : null,
+    message: state.syncFailed
+      ? capped(
+          state.skipped.length > 0
+            ? `${state.lastError}; last known: ${skippedMessage(state.skipped, state.targetCount)}`
+            : String(state.lastError),
+        )
+      : state.skipped.length > 0
+        ? skippedMessage(state.skipped, state.targetCount)
+        : null,
     lastAttemptAt: state.lastAttemptAt?.toISOString() ?? null,
     lastSuccessAt: state.lastSuccessAt?.toISOString() ?? null,
     lastError: state.lastError,
@@ -92,16 +116,34 @@ function failureCode(error: unknown): string {
 }
 class InventoryError extends Error {}
 
-function recordFailure(attemptAt: Date, message: string): void {
+/**
+ * A failed sync changes no target, so the skipped nodes are still those the database
+ * records (also after a restart, when memory holds none). Every view keeps showing them.
+ */
+async function recordFailure(attemptAt: Date, message: string): Promise<void> {
+  let skipped = inventory.skipped;
+  try {
+    const rows = await getDb().securityTarget.findMany({
+      where: { skippedReason: { not: null } },
+      select: { id: true, name: true, skippedReason: true },
+      orderBy: { id: "asc" },
+      take: 10000,
+    });
+    skipped = rows.map((row) => ({ id: row.id, name: row.name, reason: row.skippedReason!, known: true }));
+  } catch {
+    /* keep the last known list when the database cannot be read either */
+  }
   inventory = {
     ...inventory,
     status: "error",
     lastAttemptAt: attemptAt,
     lastError: message,
-    skipped: [],
+    syncFailed: true,
+    skipped,
   };
   incMetric("inventorySyncFailures");
   setMetricGauge("inventoryDegraded", 1);
+  setMetricGauge("inventorySkippedTargets", skipped.length);
 }
 
 export async function syncTargets(): Promise<void> {
@@ -136,12 +178,48 @@ export async function syncTargets(): Promise<void> {
         throw new InventoryError("agent TLS required");
     }
   } catch (error) {
-    recordFailure(attemptAt, failureCode(error));
+    await recordFailure(attemptAt, failureCode(error));
     throw error;
   }
   const syncedAt = new Date();
+  let known: Set<string>;
+  try {
+    known = await storeInventory(data, skipped, syncedAt);
+  } catch (error) {
+    await recordFailure(attemptAt, "inventory store unavailable");
+    throw error;
+  }
+  const allSkipped = skipped.length > 0 && data.length === 0;
+  inventory = {
+    status: allSkipped ? "error" : skipped.length ? "degraded" : "healthy",
+    lastAttemptAt: attemptAt,
+    // Every node skipped is a sync problem, not a fresh inventory.
+    lastSuccessAt: allSkipped ? inventory.lastSuccessAt : syncedAt,
+    lastError: allSkipped ? "no targetable nodes" : null,
+    syncFailed: false,
+    targetCount: data.length,
+    skipped: skipped.map((item) => ({ ...item, known: known.has(item.id) })),
+  };
+  setMetricGauge("inventoryTargets", data.length);
+  setMetricGauge("inventorySkippedTargets", skipped.length);
+  setMetricGauge("inventoryDegraded", skipped.length ? 1 : 0);
+  if (skipped.length) {
+    const message = skippedMessage(skipped, data.length);
+    console.warn(`[WARN] Magnus inventory ${message}; skipped nodes are ineligible for new containment actions`);
+  }
+  if (allSkipped) {
+    incMetric("inventorySyncFailures");
+    return;
+  }
+  setMetricGauge("inventoryLastSuccessSeconds", syncedAt.getTime() / 1000);
+}
+async function storeInventory(
+  data: z.infer<typeof securityInventoryExportSchema>["data"],
+  skipped: SecurityInventorySkipped[],
+  syncedAt: Date,
+): Promise<Set<string>> {
   const skippedIds = skipped.map((x) => x.id);
-  const known = await getDb().$transaction(async (tx) => {
+  return getDb().$transaction(async (tx) => {
     for (const node of data)
       await tx.securityTarget.upsert({
         where: { id: node.id },
@@ -174,28 +252,6 @@ export async function syncTargets(): Promise<void> {
         )
       : new Set<string>();
   });
-  const allSkipped = skipped.length > 0 && data.length === 0;
-  inventory = {
-    status: allSkipped ? "error" : skipped.length ? "degraded" : "healthy",
-    lastAttemptAt: attemptAt,
-    // Every node skipped is a sync problem, not a fresh inventory.
-    lastSuccessAt: allSkipped ? inventory.lastSuccessAt : syncedAt,
-    lastError: allSkipped ? "no targetable nodes" : null,
-    targetCount: data.length,
-    skipped: skipped.map((item) => ({ ...item, known: known.has(item.id) })),
-  };
-  setMetricGauge("inventoryTargets", data.length);
-  setMetricGauge("inventorySkippedTargets", skipped.length);
-  setMetricGauge("inventoryDegraded", skipped.length ? 1 : 0);
-  if (skipped.length) {
-    const message = skippedMessage(skipped, data.length);
-    console.warn(`[WARN] Magnus inventory ${message}; skipped nodes are ineligible for new containment actions`);
-  }
-  if (allSkipped) {
-    incMetric("inventorySyncFailures");
-    return;
-  }
-  setMetricGauge("inventoryLastSuccessSeconds", syncedAt.getTime() / 1000);
 }
 export async function agentHealth(
   baseUrl: string,

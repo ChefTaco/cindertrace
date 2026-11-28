@@ -17,10 +17,11 @@ type Row = {
   skippedReason: string | null;
   skippedAt: Date | null;
 };
-type IdWhere = { id?: string | { in?: string[]; notIn?: string[] } };
+type IdWhere = { id?: string | { in?: string[]; notIn?: string[] }; skippedReason?: { not: null } };
 const store = vi.hoisted(() => ({ rows: new Map<string, Row>() }));
 const bridge = vi.hoisted(() => ({ request: vi.fn() }));
 const matches = (row: Row, where: IdWhere = {}) => {
+  if (where.skippedReason && row.skippedReason === null) return false;
   const id = where.id;
   if (id === undefined) return true;
   if (typeof id === "string") return row.id === id;
@@ -51,7 +52,10 @@ const securityTarget = {
   findFirst: async ({ where }: { where: { baseUrl: string } }) =>
     [...store.rows.values()].find((row) => row.baseUrl === where.baseUrl) ?? null,
   findMany: async ({ where }: { where?: IdWhere } = {}) =>
-    [...store.rows.values()].filter((row) => matches(row, where)).map((row) => ({ ...row })),
+    [...store.rows.values()]
+      .filter((row) => matches(row, where))
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((row) => ({ ...row })),
 };
 const db = {
   securityTarget,
@@ -248,13 +252,68 @@ describe("Magnus inventory with skipped nodes", () => {
     await expect(readyTarget("a")).rejects.toThrow("Magnus skipped");
   });
 
-  it("accepts a skip reason Magnus adds later and still blocks the node", async () => {
+  it("accepts a skip reason Magnus adds later, blocks the node and counts it as other", async () => {
     magnus = answer({ data: [node("a"), node("b")] });
     await syncTargets();
     magnus = answer({ data: [node("a")], skipped: [{ id: "b", name: "node b", reason: "agent_retired" }] });
     await syncTargets();
     await expect(readyTarget("b")).rejects.toThrow("Magnus skipped this target (agent_retired)");
-    expect(await get("/inventory")).toMatchObject({ status: "degraded", skippedByReason: { agent_retired: 1 } });
+    expect(await get("/inventory")).toMatchObject({
+      status: "degraded",
+      message: "degraded: 1 node skipped (other: 1)",
+      skippedByReason: { other: 1 },
+      skipped: [{ id: "b", reason: "agent_retired" }],
+    });
+  });
+
+  it("bounds reason series and message length whatever Magnus sends", async () => {
+    const skipped = Array.from({ length: 2000 }, (_, index) => ({
+      id: `n${index}`,
+      name: `node ${index}`,
+      reason: `r${index}_${"x".repeat(56)}`,
+    }));
+    magnus = answer({ data: [node("a")], skipped: [...skipped, { id: "t", name: "t", reason: "agent_tls_required" }] });
+    await syncTargets();
+    const status = await get("/inventory");
+    expect(status.skippedByReason).toEqual({ agent_tls_required: 1, other: 2000 });
+    expect(status.message).toBe("degraded: 2001 nodes skipped (agent_tls_required: 1, other: 2000)");
+    expect(status.skipped).toHaveLength(500);
+    expect((await get("/overview", "VIEWER")).inventory.message.length).toBeLessThanOrEqual(300);
+    const series = (await metrics()).split("\n").filter((line) => line.includes("skipped_targets_by_reason"));
+    expect(series).toEqual([
+      'security_fusion_inventory_skipped_targets_by_reason{reason="agent_tls_required"} 1',
+      'security_fusion_inventory_skipped_targets_by_reason{reason="other"} 2000',
+    ]);
+    for (const call of vi.mocked(console.warn).mock.calls) expect(String(call[0]).length).toBeLessThan(400);
+  });
+
+  it("keeps reporting the skipped nodes when a later sync fails, also after a restart", async () => {
+    magnus = answer({ data: [node("a"), node("b")] });
+    await syncTargets();
+    magnus = answer({ data: [node("a")], skipped: [{ id: "b", name: "node b", reason: "agent_tls_required" }] });
+    await syncTargets();
+    magnus = () => new Response("upstream detail", { status: 503 });
+    await expect(syncTargets()).rejects.toThrow("inventory HTTP 503");
+    const expected = {
+      status: "error",
+      message: "inventory HTTP 503; last known: degraded: 1 node skipped (agent_tls_required: 1)",
+      lastError: "inventory HTTP 503",
+      skippedCount: 1,
+      skippedByReason: { agent_tls_required: 1 },
+      skipped: [{ id: "b", name: "node b", reason: "agent_tls_required", known: true }],
+    };
+    expect(await get("/inventory")).toMatchObject(expected);
+    let text = await metrics();
+    expect(text).toMatch(/^security_fusion_inventory_skipped_targets 1$/m);
+    expect(text).toMatch(/^security_fusion_inventory_skipped_targets_by_reason\{reason="agent_tls_required"\} 1$/m);
+    // A restart forgets the in-memory list; a failing first sync rebuilds it from the database.
+    resetInventoryState();
+    await expect(syncTargets()).rejects.toThrow("inventory HTTP 503");
+    expect(await get("/inventory")).toMatchObject(expected);
+    text = await metrics();
+    expect(text).toMatch(/^security_fusion_inventory_skipped_targets 1$/m);
+    await expect(readyTarget("b")).rejects.toThrow("Magnus skipped");
+    await expect(readyTarget("b", true)).resolves.toMatchObject({ id: "b" });
   });
 
   it("reports a failed sync as an error with a fixed message and keeps the targets", async () => {
