@@ -406,6 +406,49 @@ async function upsertEntity(
   return row.id;
 }
 
+function openCase(row: { status: string; archivedAt: Date | null }): boolean {
+  return !["resolved", "false_positive"].includes(row.status) && row.archivedAt === null;
+}
+
+/**
+ * Whether the case already holds an `execution-unknown` event for the same Embermend
+ * execution. Embermend may report an unknown effect again each time it is observed; the
+ * first report is the case's evidence and later ones only update when it was last seen.
+ * The later events are still stored.
+ */
+async function repeatedUnknownExecution(
+  event: SecurityFusionEvent,
+  caseId: string,
+  storedId: string,
+): Promise<boolean> {
+  const executionId = event.attributes["executionId"];
+  if (
+    event.source !== "embermend" ||
+    event.attributes["embermendSignal"] !== "execution-unknown" ||
+    typeof executionId !== "string"
+  )
+    return false;
+  const prior = await getDb().securityFusionEvent.findMany({
+    where: {
+      source: "embermend",
+      id: { not: storedId },
+      AND: [
+        { attributesJson: { contains: `"embermendSignal":"execution-unknown"` } },
+        { attributesJson: { contains: `"executionId":${JSON.stringify(executionId)}` } },
+      ],
+    },
+    orderBy: { observedAt: "desc" },
+    select: { id: true },
+    take: 100,
+  });
+  if (prior.length === 0) return false;
+  return (
+    (await getDb().securityFusionCaseEvent.count({
+      where: { caseId, eventId: { in: prior.map((row) => row.id) } },
+    })) > 0
+  );
+}
+
 async function correlate(
   event: SecurityFusionEvent,
   storedId: string,
@@ -459,13 +502,36 @@ async function correlate(
     1,
     event.confidence * (sourceTrust[event.source] ?? 0.7),
   );
-  const existing = (
-    await Promise.all(
-      fingerprints.map((fingerprint) =>
-        getDb().securityFusionCase.findUnique({ where: { fingerprint } }),
-      ),
-    )
-  ).find(Boolean);
+  // The anchor's own key finds its case whatever its status, as before. An inventory alias
+  // (only host and ip anchors have them, after the own key) finds only an open, unarchived
+  // case: a closed case of a reused address or host name is never reopened by another node.
+  const ownKeys =
+    anchor && ["host", "ip"].includes(anchor.type) ? 1 : fingerprints.length;
+  const found = await Promise.all(
+    fingerprints.map((fingerprint) =>
+      getDb().securityFusionCase.findUnique({ where: { fingerprint } }),
+    ),
+  );
+  const ownCase = found.slice(0, ownKeys).find(Boolean);
+  const aliasCase = found.slice(ownKeys).find((row) => row && openCase(row));
+  const existing = ownCase && openCase(ownCase) ? ownCase : (aliasCase ?? ownCase);
+  if (
+    existing &&
+    (await repeatedUnknownExecution(event, existing.id, storedId))
+  ) {
+    // The case already holds this execution's unknown effect: note that it was seen again
+    // instead of adding the same evidence, so repeated reports cannot fill the case.
+    await getDb().securityFusionCase.update({
+      where: { id: existing.id },
+      data: {
+        lastSeenAt: new Date(
+          Math.max(existing.lastSeenAt.getTime(), Date.parse(event.observedAt)),
+        ),
+      },
+    });
+    incMetric("securityFusionEvidenceCoalesced");
+    return existing.id;
+  }
   const fingerprint = existing?.fingerprint ?? fingerprints[0]!;
   const caseRow = await getDb().securityFusionCase.upsert({
     where: { fingerprint },

@@ -8,11 +8,13 @@ function matches(row: Row, where: Row = {}): boolean {
   return Object.entries(where).every(([key, expected]) => {
     if (compound.has(key)) return matches(row, expected);
     if (key === "OR") return (expected as Row[]).some((branch) => matches(row, branch));
+    if (key === "AND") return (expected as Row[]).every((branch) => matches(row, branch));
     if (expected instanceof Date) return row[key]?.getTime() === expected.getTime();
     if (expected && typeof expected === "object") {
       const value = row[key];
       const fold = (text: unknown) => (expected.mode === "insensitive" ? String(text).toLowerCase() : String(text));
       if ("in" in expected) return expected.in.includes(value);
+      if ("not" in expected) return value !== expected.not;
       if ("gt" in expected) return value > expected.gt;
       if ("equals" in expected) return fold(value) === fold(expected.equals);
       if ("startsWith" in expected) return fold(value).startsWith(fold(expected.startsWith));
@@ -31,6 +33,8 @@ function fakeDb(targets: Array<InventoryTarget & { syncedAt?: Date }> = []) {
     securityFusionEventEntity: [],
     securityFusionCaseEntity: [],
     securityFusionCase: [],
+    securityFusionEvent: [],
+    securityFusionCaseEvent: [],
     securityTarget: targets.map((target) => ({ syncedAt: new Date("2026-11-28T00:00:00Z"), ...target })),
   };
   const table = (model: string) => {
@@ -40,11 +44,21 @@ function fakeDb(targets: Array<InventoryTarget & { syncedAt?: Date }> = []) {
       findFirst: async ({ where }: Row) => rows.find((row) => matches(row, where)) ?? null,
       findMany: async ({ where, take }: Row = {}) => rows.filter((row) => matches(row, where)).slice(0, take ?? Infinity),
       count: async ({ where }: Row = {}) => rows.filter((row) => matches(row, where)).length,
-      update: async ({ where }: Row) => rows.find((row) => matches(row, where)),
+      create: async ({ data }: Row) => {
+        const created = { id: `${model}-${++sequence}`, ...data };
+        rows.push(created);
+        return created;
+      },
+      // Plain values only; increments are not modelled.
+      update: async ({ where, data }: Row) => {
+        const row = rows.find((item) => matches(item, where));
+        if (row) for (const [key, value] of Object.entries(data ?? {})) if (!(value && typeof value === "object" && !(value instanceof Date))) row[key] = value;
+        return row;
+      },
       upsert: async ({ where, create, update }: Row) => {
         const row = rows.find((item) => matches(item, where));
-        if (row) return Object.assign(row, update);
-        const created = { id: `${model}-${++sequence}`, evidenceAcceptedCount: 0, ...create };
+        if (row) return Object.assign(row, Object.fromEntries(Object.entries(update).filter(([, value]) => value !== undefined)));
+        const created = { id: `${model}-${++sequence}`, status: "new", archivedAt: null, evidenceAcceptedCount: 0, ...create };
         rows.push(created);
         return created;
       },
@@ -90,8 +104,8 @@ function event(overrides: Partial<SecurityFusionEvent>): SecurityFusionEvent {
 }
 const finding = (severity: SecurityFusionEvent["severity"], nodeId = "node-web") =>
   event({ severity, entities: [{ type: "service", value: "embermend-worker" }, { type: "host", value: nodeId }], attributes: { nodeId, ...(severity === "high" || severity === "critical" ? { embermendSignal: "vulnerable-host" } : {}) } });
-const execution = (signal: "execution-failed" | "execution-unknown", nodeId = "node-web") =>
-  event({ kind: "embermend.execution.receipt", entities: [{ type: "user", value: "operator-1" }, { type: "host", value: nodeId }], attributes: { nodeId, outcome: "failure", embermendSignal: signal } });
+const execution = (signal: "execution-failed" | "execution-unknown", nodeId = "node-web", executionId = "op-1", observedAt = at) =>
+  event({ kind: "embermend.execution.receipt", observedAt, entities: [{ type: "user", value: "operator-1" }, { type: "host", value: nodeId }], attributes: { nodeId, outcome: "failure", embermendSignal: signal, executionId } });
 const wazuh = (host: string) =>
   event({ source: "wazuh", kind: "wazuh.alert.rootcheck", severity: "medium", entities: [{ type: "host", value: host }] });
 const ids = (address: string) =>
@@ -168,5 +182,69 @@ describe("Embermend events join the node's cases", () => {
     const [wazuhCase] = await ingest([wazuh("web-1.lab.example")]);
     expect(unknownNode).toBeDefined();
     expect(wazuhCase).not.toBe(unknownNode);
+  });
+});
+
+describe("aliases never reopen or join closed cases", () => {
+  const close = (caseId: string | undefined, status: string, archivedAt: Date | null = null) => {
+    const row = current.tables["securityFusionCase"]!.find((item) => item.id === caseId)!;
+    Object.assign(row, { status, archivedAt });
+  };
+
+  it("a reused address does not merge a new node into the previous node's resolved case", async () => {
+    const [previous] = await ingest([ids("192.0.2.10")]);
+    close(previous, "resolved");
+    // node-web leaves; node-new is enrolled at the same address.
+    current.tables["securityTarget"]!.splice(
+      0,
+      Infinity,
+      { ...web, syncedAt: new Date(0) },
+      { id: "node-new", name: "new", hostname: "new-1.lab.example", baseUrl: "https://192.0.2.10:4001", syncedAt: new Date("2026-11-28T00:00:00Z") },
+    );
+    const [fresh] = await ingest([finding("high", "node-new")]);
+    expect(fresh).not.toBe(previous);
+    expect(current.tables["securityFusionCase"]!.find((item) => item.id === previous)!.status).toBe("resolved");
+    // A later alert on the address joins the current node's open case, not the old one.
+    expect(await ingest([ids("192.0.2.10")])).toEqual([fresh]);
+    expect(current.tables["securityFusionCase"]!.find((item) => item.id === previous)!.status).toBe("resolved");
+  });
+
+  it("evidence under a closed case's own key still reopens it when no open alias case exists", async () => {
+    const [own] = await ingest([ids("198.51.100.7")]);
+    close(own, "resolved");
+    expect(await ingest([ids("198.51.100.7")])).toEqual([own]);
+    expect(current.tables["securityFusionCase"]!.find((item) => item.id === own)!.status).toBe("new");
+  });
+
+  it("a false-positive or archived alias case is left alone; an open one is joined", async () => {
+    const [falsePositive] = await ingest([wazuh("web-1.lab.example")]);
+    close(falsePositive, "false_positive");
+    const [nodeCase] = await ingest([finding("critical")]);
+    expect(nodeCase).not.toBe(falsePositive);
+    expect(current.tables["securityFusionCase"]!.find((item) => item.id === falsePositive)!.status).toBe("false_positive");
+    close(nodeCase, "investigating", new Date("2026-11-28T09:00:00Z"));
+    const [addressCase] = await ingest([ids("192.0.2.10")]);
+    expect(addressCase).not.toBe(nodeCase);
+    close(nodeCase, "investigating", null);
+    expect(await ingest([execution("execution-failed")])).toEqual([nodeCase]);
+  });
+});
+
+describe("repeated unknown executions are coalesced", () => {
+  const caseEvents = (caseId: string | undefined) => current.tables["securityFusionCaseEvent"]!.filter((row) => row.caseId === caseId);
+
+  it("adds an execution's unknown effect to the case once and only updates when it was last seen", async () => {
+    const [nodeCase] = await ingest([execution("execution-unknown", "node-web", "op-1", "2026-11-28T10:00:00.000Z")]);
+    for (const second of [1, 2, 3])
+      expect(await ingest([execution("execution-unknown", "node-web", "op-1", `2026-11-28T10:00:0${second}.000Z`)])).toEqual([nodeCase]);
+    expect(caseEvents(nodeCase)).toHaveLength(1);
+    expect(current.tables["securityFusionCase"]!.find((row) => row.id === nodeCase)!.lastSeenAt.toISOString()).toBe("2026-11-28T10:00:03.000Z");
+    // Every report is still stored as an event.
+    expect(current.tables["securityFusionEvent"]!.filter((row) => row.kind === "embermend.execution.receipt")).toHaveLength(4);
+    // Another execution, the same execution's failure, and other evidence are still added.
+    expect(await ingest([execution("execution-unknown", "node-web", "op-2")])).toEqual([nodeCase]);
+    expect(await ingest([execution("execution-failed", "node-web", "op-1")])).toEqual([nodeCase]);
+    expect(await ingest([wazuh("web-1.lab.example")])).toEqual([nodeCase]);
+    expect(caseEvents(nodeCase)).toHaveLength(4);
   });
 });

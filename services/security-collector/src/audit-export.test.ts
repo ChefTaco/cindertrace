@@ -236,9 +236,12 @@ describe("HiveAuditRecord mapping", () => {
     });
     expect(vulnerable.entities).toEqual([{ type: "user", value: "operator-1" }, { type: "host", value: "node-a" }]);
     const failed = securityFusionEventSchema.parse(auditRecordEvent(execution("failed")));
-    expect(failed).toMatchObject({ severity: "high", summary: "Embermend execution op-1 on node node-a failed", attributes: { embermendSignal: "execution-failed" } });
+    expect(failed).toMatchObject({ severity: "high", summary: "Embermend execution op-1 on node node-a failed", attributes: { embermendSignal: "execution-failed", executionId: "op-1" } });
+    expect(vulnerable.attributes).not.toHaveProperty("executionId");
+    // An execution ID outside the plain identifier pattern is not used for coalescing.
+    expect(auditRecordEvent({ ...execution("unknown"), target: { type: "execution", id: "op 1\"" } }).attributes).not.toHaveProperty("executionId");
     const unknown = auditRecordEvent(execution("unknown"));
-    expect(unknown).toMatchObject({ severity: "high", attributes: { embermendSignal: "execution-unknown" } });
+    expect(unknown).toMatchObject({ severity: "high", attributes: { embermendSignal: "execution-unknown", executionId: "op-1" } });
     expect(unknown.summary).toContain("unknown effect and needs reconciliation");
     // Other Embermend records keep the documented mapping and carry no signal.
     const completed = auditRecordEvent(execution("completed"));

@@ -277,6 +277,7 @@ export function findingSeverity(record: HiveAuditRecord): SecurityFusionSeverity
 
 const EMBERMEND_FINDING_ACTIONS = new Set(["finding.observed", "finding.recurred"]);
 const EMBERMEND_EXECUTION_ACTIONS = new Set(["execution.receipt", "execution.reconciled"]);
+const EXECUTION_ID = /^[A-Za-z0-9._:-]{1,200}$/;
 
 /**
  * The Embermend records Cindertrace treats as security signals on a Magnus node:
@@ -338,6 +339,11 @@ export function auditRecordEvent(record: HiveAuditRecord): SecurityFusionEvent {
   // Embermend names the Magnus node a finding was observed on or an execution ran on.
   if (source === "embermend" && subjectNodeId) entities.push({ type: "host", value: subjectNodeId });
   const signal = embermendSignal(record);
+  const targetId = record.target?.id;
+  const executionId =
+    (signal === "execution-failed" || signal === "execution-unknown") && targetId && EXECUTION_ID.test(targetId)
+      ? targetId
+      : undefined;
   const actorName = label ?? record.actor.id;
   const target =
     record.target?.type || record.target?.id
@@ -373,6 +379,8 @@ export function auditRecordEvent(record: HiveAuditRecord): SecurityFusionEvent {
       ...(subjectNodeId ? { nodeId: subjectNodeId } : {}),
       // Read by the API's correlation: these signals open or join a case keyed by the node.
       ...(signal ? { embermendSignal: signal } : {}),
+      // The execution an execution signal is about: the API coalesces its repeated unknown reports.
+      ...(executionId ? { executionId } : {}),
       details: record.details,
     },
     evidence: [{ sourceLocator: record.id, mediaType: "application/json" }],
