@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-01
+
+### Security
+
+- The image and the package lock ship `cross-spawn` 7.1.2 (from 7.0.6) for GHSA-ghv9-86vm-4v8m (CVE-2026-137199, command injection when spawning batch files on Windows, fixed in 7.1.0). `argon2` pulls it in through `cross-env`, so it is in the runtime image's `/app/node_modules`; the Prisma CLI also uses it. The flaw affects Windows only and the Linux image was not exploitable, but the locked package carried the advisory and image scans reported it as critical. Lock-only change; no dependency ranges change.
+
+No database migration and no setting changes are required.
+
 ## [0.12.0] - 2026-11-29
 
 ### Added
