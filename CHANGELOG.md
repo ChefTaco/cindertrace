@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-02
+
+### Security
+
+- OpenSSL 4.0.4 in the image (CVE-2026-107494, CVE-2026-124709). No behaviour change.
+
+No database migration and no setting changes are required.
+
 ## [0.12.1] - 2026-12-01
 
 ### Security
