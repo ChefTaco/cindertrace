@@ -3,6 +3,6 @@
   "product": "cindertrace",
   "layoutVersion": 2,
   "rollbackCompatible": false,
-  "notes": "Layout 2 (0.8.0): HiveXUI through the gateway replaces the standalone console; 0.7.x Compose installations move by the manual steps in docs/UPGRADING.md. Schema profile cindertrace-v2 adds lab run, checkpoint and simulation tables; rollback requires a reviewed compatible schema and verified restore, and no down migration is applied. 0.12.0 adds the additive migration 20261128000000_inventory_skipped_targets (two nullable columns on security_targets) within cindertrace-v2; rollbackCompatible stays false. 0.12.1 is a dependency-only security update (cross-spawn 7.1.2) with no migration.",
+  "notes": "Layout 2 (0.8.0): HiveXUI through the gateway replaces the standalone console; 0.7.x Compose installations move by the manual steps in docs/UPGRADING.md. Schema profile cindertrace-v2 adds lab run, checkpoint and simulation tables; rollback requires a reviewed compatible schema and verified restore, and no down migration is applied. 0.12.0 adds the additive migration 20261128000000_inventory_skipped_targets (two nullable columns on security_targets) within cindertrace-v2; rollbackCompatible stays false. 0.12.1 is a dependency-only security update (cross-spawn 7.1.2) with no migration. 0.12.2 is an image rebuild with OpenSSL 4.0.4 and no migration.",
   "schemaProfile": "cindertrace-v2"
 }
