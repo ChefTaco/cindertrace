@@ -1,9 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { Hono } from "hono";
-import { browserAuthRouter } from "./routes.js";
+import { browserAuthRouter, LOGIN_REQUESTS_PER_MINUTE } from "./routes.js";
 import { exactBrowserOrigin } from "./origin.js";
 import { BrowserSessions } from "./sessions.js";
-import { createAuthProtection } from "./throttling.js";
 const env = {
   CINDERTRACE_BROWSER_AUTH_ENABLED: "true",
   DASHBOARD_PUBLIC_ORIGIN: "https://console.example.com",
@@ -18,16 +17,19 @@ function fixture() {
     revoke = vi.fn().mockResolvedValue(undefined),
     audit = vi.fn().mockResolvedValue(undefined),
     release = vi.fn().mockResolvedValue(undefined),
+    recordFailure = vi.fn().mockResolvedValue(undefined),
     clearSuccessfulPair = vi.fn().mockResolvedValue(undefined);
   const admission = vi
     .fn()
     .mockResolvedValue({
       allowed: true,
       retryAfterSeconds: 0,
+      reportRefusal: false,
       sourceLabel: "source-hash",
       usernameLabel: "username-hash",
       pairLabel: "pair-hash",
       release,
+      recordFailure,
       clearSuccessfulPair,
     });
   const app = new Hono().route(
@@ -38,9 +40,10 @@ function fixture() {
         ({ create, verify, revoke }) as unknown as BrowserSessions,
       admission,
       audit,
+      loginRateLimit: async (_c, next) => next(),
     }),
   );
-  return { app, create, verify, revoke, audit, admission, release };
+  return { app, create, verify, revoke, audit, admission, release, recordFailure, clearSuccessfulPair };
 }
 const login = (
   app: Hono,
@@ -85,6 +88,7 @@ it("denies invalid credentials and admission outages without creating a session"
   expect((await login(f.app, undefined, "wrong")).status).toBe(401);
   expect(f.create).not.toHaveBeenCalled();
   expect(f.release).toHaveBeenCalledOnce();
+  expect(f.recordFailure).toHaveBeenCalledOnce();
   f.admission.mockRejectedValueOnce(Error("Private Redis diagnostics"));
   const result = await login(f.app);
   expect(result.status).toBe(503);
@@ -116,27 +120,59 @@ it("does not clear a cookie when durable revocation fails, and rejects an oversi
   expect(oversized.status).toBe(413);
   expect(f.admission).not.toHaveBeenCalled();
 });
-it("preserves durable rate and concurrency protections and fails closed on storage outage", async () => {
-  vi.stubEnv("SESSION_SECRET", "s".repeat(64));
-  const store = {
-      eval: vi
-        .fn()
-        .mockResolvedValueOnce(1)
-        .mockResolvedValueOnce([2, 2, 6])
-        .mockResolvedValueOnce(0),
-      del: vi.fn().mockResolvedValue(1),
-    },
-    sleep = vi.fn().mockResolvedValue(undefined);
-  const begin = createAuthProtection(store, sleep);
-  const permit = await begin("198.51.100.1", "Admin");
-  expect(permit.allowed).toBe(false);
-  expect(permit.retryAfterSeconds).toBe(900);
-  expect(sleep).toHaveBeenCalledWith(4000);
-  await permit.release();
-  expect(store.eval).toHaveBeenCalledTimes(3);
-  const broken = createAuthProtection(
-    { eval: vi.fn().mockRejectedValue(Error("offline")), del: vi.fn() },
-    sleep,
+it("counts only failed sign-ins and records a refused client once, not once per request", async () => {
+  const f = fixture();
+  expect((await login(f.app)).status).toBe(200);
+  expect(f.recordFailure).not.toHaveBeenCalled();
+  expect(f.clearSuccessfulPair).toHaveBeenCalledOnce();
+  f.audit.mockClear();
+  const refused = (reportRefusal: boolean) => ({
+    allowed: false,
+    retryAfterSeconds: 900,
+    reportRefusal,
+    sourceLabel: "source-hash",
+    usernameLabel: "username-hash",
+    pairLabel: "pair-hash",
+    release: f.release,
+    recordFailure: f.recordFailure,
+    clearSuccessfulPair: f.clearSuccessfulPair,
+  });
+  f.admission.mockResolvedValueOnce(refused(true));
+  const first = await login(f.app);
+  expect(first.status).toBe(429);
+  expect(first.headers.get("retry-after")).toBe("900");
+  expect(f.audit).toHaveBeenCalledExactlyOnceWith(
+    "auth.login_throttled",
+    "anonymous",
+    expect.anything(),
+    "unverified",
+    "admin",
   );
-  await expect(broken("source", "user")).rejects.toThrow();
+  f.admission.mockResolvedValue(refused(false));
+  for (let index = 0; index < 25; index++) expect((await login(f.app)).status).toBe(429);
+  expect(f.audit).toHaveBeenCalledOnce();
+  expect(f.recordFailure).not.toHaveBeenCalled();
+});
+it("limits sign-in requests per client address before reading them", async () => {
+  const { createRateLimiter } = await import("@hivemagnus/hive-common/rate-limit");
+  const { rateLimitMiddleware } = await import("../middleware/rate-limit.js");
+  const f = fixture();
+  const route = (store: ReturnType<typeof createRateLimiter>) =>
+    new Hono().route(
+      "/auth",
+      browserAuthRouter({
+        env,
+        admission: f.admission,
+        audit: f.audit,
+        sessions: async () => ({ create: f.create }) as unknown as BrowserSessions,
+        loginRateLimit: rateLimitMiddleware({ failClosed: true, store }),
+      }),
+    );
+  const app = route(createRateLimiter({ limit: LOGIN_REQUESTS_PER_MINUTE, windowMs: 60_000 }));
+  const statuses: number[] = [];
+  for (let index = 0; index <= LOGIN_REQUESTS_PER_MINUTE; index++) statuses.push((await login(app)).status);
+  expect(statuses.slice(0, LOGIN_REQUESTS_PER_MINUTE).every((status) => status === 200)).toBe(true);
+  expect(statuses[LOGIN_REQUESTS_PER_MINUTE]).toBe(429);
+  expect(f.admission).toHaveBeenCalledTimes(LOGIN_REQUESTS_PER_MINUTE);
+  expect(f.audit).toHaveBeenCalledTimes(LOGIN_REQUESTS_PER_MINUTE);
 });

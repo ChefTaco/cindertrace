@@ -25,7 +25,7 @@ and its public `GET /health` response reports the mode in `authLimitsRelaxed`.
 
 | API | Behavior |
 | --- | --- |
-| `POST /api/v1/auth/local/login` | Exact Origin, bounded JSON credentials, durable source/account/pair throttling, Argon2id verification, audited session creation |
+| `POST /api/v1/auth/local/login` | Exact Origin, a per-address request limit, bounded JSON credentials, durable [failed sign-in limits](#failed-sign-in-limits), Argon2id verification, audited session creation |
 | `GET /api/v1/auth/local/session` | Current identity after signature, issuer, audience, expiry, credential generation and durable revocation checks |
 | `POST /api/v1/auth/local/logout?all=true` | Revoke the current or all local sessions before clearing the cookie |
 
@@ -90,7 +90,31 @@ is `loopback`. An invalid entry stops the API at startup.
 - In a Hive suite, list the address of Hive's ingress, which sends exactly one
   client address.
 
-Successful sign-ins do not count toward a source's limit; failed attempts do.
+## Failed sign-in limits
+
+Only failed sign-ins are counted (a wrong password or a wrong authenticator code), for
+15 minutes each. They are kept in Redis, so they are shared by every API process and
+survive a restart.
+
+- One client address is refused (`429` with `Retry-After`) after 5 failed sign-ins to
+  the same account, or after 20 failed sign-ins in all. A repeated failure from one
+  address to one account also waits longer each time before it is checked (250 ms up
+  to 4 seconds).
+- Failed sign-ins to an account from *other* addresses never cause a sign-in to be
+  refused. After 5 of them the account's sign-ins wait a little before they are
+  checked (at most 2 seconds). Someone who knows a user name therefore cannot keep
+  that account out.
+- A successful sign-in clears the count for that address and account only.
+- One address may send 30 sign-in requests a minute, whatever their outcome, and have
+  two passwords checked at a time; eight are checked at a time in all. A waiting
+  sign-in holds none of those places. Without Redis the route answers `503`.
+- A refused client is written to the audit records (`auth.login_throttled`) when the
+  refusals start and then at most once a minute for each address, not once for each
+  request. `/metrics` counts the rest as
+  `security_fusion_sign_in_refusals_not_recorded`.
+
+All of these are keyed on the client address described above, so a wrong
+`CINDERTRACE_TRUSTED_PROXIES` makes every browser share one allowance.
 
 ## Adoption and recovery
 

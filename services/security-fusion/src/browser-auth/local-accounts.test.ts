@@ -121,14 +121,16 @@ it("signs in an account with TOTP only with a fresh code, once", async () => {
     }),
   } as unknown as BrowserSessions;
   const audit = vi.fn().mockResolvedValue(undefined);
+  const recordFailure = vi.fn().mockResolvedValue(undefined);
   const app = new Hono().route("/auth", browserAuthRouter({
     env,
     sessions: async () => service,
     admission: vi.fn().mockResolvedValue({
-      allowed: true, retryAfterSeconds: 0, sourceLabel: "s", usernameLabel: "u", pairLabel: "p",
-      release: vi.fn().mockResolvedValue(undefined), clearSuccessfulPair: vi.fn().mockResolvedValue(undefined),
+      allowed: true, retryAfterSeconds: 0, reportRefusal: false, sourceLabel: "s", usernameLabel: "u", pairLabel: "p",
+      release: vi.fn().mockResolvedValue(undefined), recordFailure, clearSuccessfulPair: vi.fn().mockResolvedValue(undefined),
     }),
     audit,
+    loginRateLimit: async (_c, next) => next(),
   }));
   const login = (body: Record<string, string>) => app.request("/auth/login", {
     method: "POST",
@@ -138,8 +140,11 @@ it("signs in an account with TOTP only with a fresh code, once", async () => {
   const missing = await login({});
   expect(missing.status).toBe(401);
   expect(await missing.json()).toEqual({ error: "Authentication code required", totpRequired: true });
+  // Asking for the code is a step of a normal sign-in, not a failed one.
+  expect(recordFailure).not.toHaveBeenCalled();
   const code = totpCode(Buffer.alloc(20), Math.floor(Date.now() / 30_000));
   expect((await login({ totp: code === "000000" ? "111111" : "000000" })).status).toBe(401);
+  expect(recordFailure).toHaveBeenCalledOnce();
   const ok = await login({ totp: code });
   expect(ok.status).toBe(200);
   expect(await ok.json()).toMatchObject({ username: "analyst", role: "OPERATOR", userId: "local:analyst" });

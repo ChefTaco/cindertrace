@@ -1,6 +1,6 @@
 import { appendBrowserSecurityEvent } from "./security-events.js";
 import { boundedLoginBody } from "./body.js";
-import { Hono, type Context } from "hono";
+import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
 import { z } from "zod";
 import { localBrowserLoginSchema } from "@cindertrace/contracts";
@@ -12,6 +12,12 @@ import { beginAuthentication } from "./throttling.js";
 import { authenticateLocal } from "./credentials.js";
 import { verifyTotp } from "./totp.js";
 import { setting } from "../config/settings.js";
+import { rateLimitMiddleware } from "../middleware/rate-limit.js";
+import {
+  authLimitsRelaxed,
+  RELAXED_AUTH_ATTEMPT_CEILING,
+} from "../config/auth-limits.js";
+import { incMetric } from "../routes/metrics.js";
 import {
   BrowserSessions,
   browserSessions,
@@ -21,6 +27,8 @@ import {
 } from "./sessions.js";
 
 const Login = localBrowserLoginSchema;
+/** Sign-in requests one client address may send in a minute, whatever their outcome. */
+export const LOGIN_REQUESTS_PER_MINUTE = 30;
 async function peerAddress(
   c: Context<AppVariables>,
   env: NodeJS.ProcessEnv,
@@ -32,6 +40,8 @@ type Dependencies = {
   env?: NodeJS.ProcessEnv;
   sessions?: () => Promise<BrowserSessions>;
   admission?: typeof beginAuthentication;
+  /** Tests: replaces the per-address request limit on the sign-in route. */
+  loginRateLimit?: MiddlewareHandler;
   audit?: (
     action: string,
     actorId: string,
@@ -77,7 +87,19 @@ export function browserAuthRouter(
       return c.json({ error: "Exact browser origin required" }, 403);
     return next();
   });
-  router.post("/login", async (c) => {
+  // Every sign-in request counts here, per client address, before its body is read.
+  // Without Redis the route answers 503 rather than run unmetered password checks.
+  const loginRateLimit =
+    dependencies.loginRateLimit ??
+    rateLimitMiddleware({
+      max: authLimitsRelaxed(env)
+        ? RELAXED_AUTH_ATTEMPT_CEILING
+        : LOGIN_REQUESTS_PER_MINUTE,
+      windowMs: 60_000,
+      keyPrefix: "local-sign-in",
+      failClosed: true,
+    });
+  router.post("/login", loginRateLimit, async (c) => {
     let permit: Admission | undefined;
     try {
       let raw: string;
@@ -101,18 +123,23 @@ export function browserAuthRouter(
         pair: permit.pairLabel,
       };
       if (!permit.allowed) {
-        await audit(
-          "auth.login_throttled",
-          "anonymous",
-          labels,
-          source,
-          body.username,
-        );
+        // One record when a client starts being refused, then at most one a minute:
+        // a refused client must not be able to fill the audit records.
+        if (permit.reportRefusal)
+          await audit(
+            "auth.login_throttled",
+            "anonymous",
+            labels,
+            source,
+            body.username,
+          );
+        else incMetric("signInRefusalsNotRecorded");
         c.header("Retry-After", String(permit.retryAfterSeconds));
         return c.json({ error: "Too many login attempts" }, 429);
       }
       const account = await authenticateLocal(body.username, body.password, env);
       if (!account) {
+        await permit.recordFailure();
         await audit(
           "auth.login_failed",
           "anonymous",
@@ -126,6 +153,8 @@ export function browserAuthRouter(
         // The password was right; the account also needs a fresh authenticator code.
         const step = body.totp === undefined ? null : verifyTotp(account.totpSecret, body.totp);
         if (step === null || !(await (await sessions()).consumeTotpStep(account.username, step))) {
+          // A missing code is the first step of a normal sign-in; a wrong one is a guess.
+          if (body.totp !== undefined) await permit.recordFailure();
           await audit(
             "auth.login_failed",
             "anonymous",

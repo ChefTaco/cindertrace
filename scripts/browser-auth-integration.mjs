@@ -74,6 +74,7 @@ try {
   for (let index = 0; index < 6; index++) {
     const permit = await begin("198.51.100.1", "admin");
     assert.equal(permit.allowed, index < 5);
+    if (permit.allowed) await permit.recordFailure();
     await permit.release();
   }
   process.stdout.write(

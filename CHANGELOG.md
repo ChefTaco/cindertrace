@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Security
+
+- Local sign-in limits can no longer be used to keep an account out. Before, every sign-in attempt counted against the account before the password was checked: eleven attempts in 15 minutes on a known user name, from anywhere, made the API refuse that account's correct password, and a few slow connections could hold every sign-in place while they waited. Now only failed sign-ins count. A client address is refused after 5 failures for one account or 20 in all, as before; failures from other addresses only add a wait of at most 2 seconds to that account's sign-ins and never refuse them. A waiting sign-in no longer holds a place, one address can have two passwords checked at a time (eight in all), and `POST /api/v1/auth/local/login` has its own limit of 30 requests a minute for each client address, which answers `503` when Redis is unavailable. A request for the authenticator code (password right, no code sent yet) is not a failure. See [failed sign-in limits](docs/BROWSER_AUTH.md#failed-sign-in-limits).
+- A refused sign-in client is written to the audit records and the UI security log once when the refusals start and then at most once a minute for each address. Before, every refused request wrote a database audit row and a synced line to `ui-security/events.jsonl`. `/metrics` counts the refusals that were not written as `security_fusion_sign_in_refusals_not_recorded`.
+
+### Upgrade notes
+
+- Sign-in limits: no setting changes. Counts from the release before run out within 15 minutes of the upgrade. If you alert on the number of `auth.login_throttled` records, expect at most one a minute for each client address.
+
 ## [0.12.2] - 2026-12-02
 
 ### Security
