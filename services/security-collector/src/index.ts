@@ -1,13 +1,14 @@
 import { collectHiveSecurity, hiveTokenProvider } from "./hive.js";
 import {
-  parseUiSecurity,
+  readUiSecurityPage,
+  UiDropLedger,
+  uiSecurityQuery,
   uiWindowStart,
   uiApplications,
   type UiSources,
 } from "./ui-security.js";
 import { createHmac, randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
-import { createSocket } from "node:dgram";
 import {
   createReadStream,
   existsSync,
@@ -47,6 +48,7 @@ import {
   ingestRejection,
 } from "./runtime-security.js";
 import { fetchCompleteLokiWindow } from "./loki-query.js";
+import { listenUdp, readUdpListenerConfig } from "./udp-listener.js";
 import {
   OathweaveTokenCache,
   pollAuditSource,
@@ -54,6 +56,7 @@ import {
 } from "./audit-export.js";
 
 const runtimeConfig = readSecurityCollectorRuntimeConfig();
+const udpConfig = readUdpListenerConfig(process.env, runtimeConfig.maxQueueEvents);
 const collectorStartedAt = new Date();
 const quietPolicy = readQuietSourcePolicy(
   process.env,
@@ -106,7 +109,10 @@ function setSourceStatus(
   });
 }
 
-function enqueue(event: SecurityFusionEvent | null): boolean {
+function enqueue(
+  event: SecurityFusionEvent | null,
+  datagramBudget?: number,
+): boolean {
   if (!event) return true;
   const rejection = ingestRejection(event);
   if (rejection) {
@@ -119,12 +125,14 @@ function enqueue(event: SecurityFusionEvent | null): boolean {
     !currentHealth?.lastEventAt || event.observedAt > currentHealth.lastEventAt
       ? event.observedAt
       : currentHealth.lastEventAt;
-  const result = queue.enqueue(event);
+  const result = queue.enqueue(event, datagramBudget);
   if (result === "full") {
     setSourceStatus(
       event.source,
       "error",
-      `collector queue reached its ${runtimeConfig.maxQueueEvents} event limit; event dropped`,
+      datagramBudget !== undefined && queue.size < runtimeConfig.maxQueueEvents
+        ? `UDP input reached its ${datagramBudget} queued event limit; event dropped`
+        : `collector queue reached its ${runtimeConfig.maxQueueEvents} event limit; event dropped`,
     );
     return false;
   }
@@ -322,11 +330,18 @@ function udp(
   port: number,
   parser: (buffer: Buffer, address: string) => SecurityFusionEvent | null,
 ): void {
-  const socket = createSocket("udp4");
-  socket.on("message", (message, remote) =>
-    enqueue(parser(message, remote.address)),
-  );
-  socket.bind(port, process.env["SECURITY_FUSION_BIND"] ?? "127.0.0.1");
+  listenUdp({
+    port,
+    config: udpConfig,
+    // Datagram events have a queue budget of their own, so a flood of them cannot
+    // take the places polled sources need.
+    onDatagram: (message, address) =>
+      enqueue(parser(message, address), udpConfig.maxQueuedEvents),
+    onRefused: (total) =>
+      console.error(
+        `UDP port ${port}: ${total} datagram${total === 1 ? "" : "s"} discarded from senders outside SECURITY_FUSION_UDP_SENDERS`,
+      ),
+  });
 }
 
 async function pollJson(
@@ -553,11 +568,10 @@ const uiSources: UiSources = JSON.parse(
 const enabledUiSources = [...new Set(Object.values(uiApplications))].filter(
   (source) => Array.isArray(uiSources[source]) && uiSources[source]!.length > 0,
 );
-const uiLogApplications = Object.entries(uiApplications)
-  .filter(([, source]) => enabledUiSources.includes(source))
-  .map(([application]) => application)
-  .join("|");
-async function pollUiSecurity(): Promise<void> {
+const uiQuery = uiSecurityQuery(uiSources);
+const uiDrops = new UiDropLedger();
+let uiDropsAtBoundary: ReadonlySet<string> = new Set();
+async function pollUiSecurity(): Promise<PollNotes> {
   const base = lokiEnvironment("URL")?.replace(/\/$/u, "");
   const credential = process.env["LOKI_READ_TOKEN"];
   if (!base?.startsWith("https://") || !credential)
@@ -570,7 +584,7 @@ async function pollUiSecurity(): Promise<void> {
   // Inclusive replay keeps same-timestamp boundaries complete; event UUIDs deduplicate.
   const entries = await fetchCompleteLokiWindow(
     base,
-    `{job="syslog",syslog_app=~"${uiLogApplications}"}`,
+    uiQuery,
     start,
     end,
     1000,
@@ -585,15 +599,29 @@ async function pollUiSecurity(): Promise<void> {
       return parseBoundedJson(body, "UI audit Loki");
     },
   );
-  // Parse the whole page before enqueueing; malformed trusted input holds the cursor.
-  const events = entries.map((entry) =>
-    parseUiSecurity(entry.line, entry.labels, uiSources),
-  );
-  for (const event of events)
+  // Parse the whole page before enqueueing. A line that is not an acceptable record is
+  // dropped and counted and the cursor moves past it: holding the cursor on it would
+  // stop every later sign-in record from being read for as long as Loki keeps the line.
+  const page = readUiSecurityPage(entries, uiSources, uiDropsAtBoundary);
+  if (entries.length) uiDropsAtBoundary = page.boundaryDropped;
+  const droppedNow = Object.values(page.dropped).reduce((sum, count) => sum + count, 0);
+  if (droppedNow > 0) {
+    uiDrops.record(page.dropped);
+    console.error(
+      `UI audit: dropped ${droppedNow} line${droppedNow === 1 ? "" : "s"} from an unexpected sender or with an invalid record`,
+    );
+  }
+  for (const event of page.events)
     if (!enqueue(event)) throw Error("UI audit queue full; checkpoint held");
   if (entries.length)
     for (const source of enabledUiSources)
       cursors.set(source, entries.at(-1)!.timestampNs.toString());
+  const notes: PollNotes = {};
+  for (const source of enabledUiSources) {
+    const note = uiDrops.note(source);
+    if (note) notes[source] = note;
+  }
+  return notes;
 }
 
 function followDnsLog(path: string): void {
@@ -612,7 +640,7 @@ function followDnsLog(path: string): void {
 }
 
 // Loki polling needs no UDP listener when syslog terminates at an external collector.
-if (process.env["SECURITY_FUSION_UDP_ENABLED"] === "true") {
+if (udpConfig.enabled) {
   udp(Number(process.env["UNIFI_CEF_PORT"] ?? 5514), (buffer) =>
     parseCef(buffer.toString("utf8")),
   );
@@ -628,13 +656,15 @@ setInterval(() => {
     );
   });
 }, 2_000);
+/** A poll that worked may still name sources that are degraded, with the reason. */
+type PollNotes = Partial<Record<SecurityFusionSource, string>> | void;
 function runPoll(
   label: string,
   sources: SecurityFusionSource[],
-  poll: () => Promise<void>,
+  poll: () => Promise<PollNotes>,
 ): Promise<void> {
   return poll()
-    .then(() => {
+    .then((notes) => {
       const now = new Date();
       for (const source of sources) {
         const quiet = quietSourceError(
@@ -644,7 +674,8 @@ function runPoll(
           now,
           quietPolicy,
         );
-        if (quiet) setSourceStatus(source, "degraded", quiet);
+        const degraded = notes?.[source] ?? quiet;
+        if (degraded) setSourceStatus(source, "degraded", degraded);
         else setSourceStatus(source, "healthy");
       }
     })

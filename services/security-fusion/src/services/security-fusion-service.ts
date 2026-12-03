@@ -37,6 +37,7 @@ import {
   type AgentIdentity,
 } from "./agent-entities.js";
 import { inventoryAnchorKeys } from "./host-aliases.js";
+import { caseNotificationMessage } from "../utils/chat-text.js";
 
 const severityRank: Record<string, number> = {
   info: 0,
@@ -666,7 +667,8 @@ async function correlate(
     await notifyChatterMost(
       caseRow.id,
       `${caseRow.id}:${transition}:${caseRow.severity}:${caseRow.lastSeenAt.toISOString()}`,
-      `**Security Fusion ${caseRow.severity.toUpperCase()} case ${transition}**\n${caseRow.title}\n${caseRow.summary}\nCase: ${caseRow.id}`,
+      // The title and summary come from collected events: send them as literal text.
+      caseNotificationMessage(caseRow, transition),
     );
   }
   return caseRow.id;
