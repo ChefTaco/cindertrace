@@ -17,6 +17,13 @@ selecting the configured source stream, and its dedicated read credential. UI
 audit collection uses `UI_SECURITY_SOURCES_JSON` and the authenticated Loki
 transport; it does not enable network sources.
 
+`UI_SECURITY_SOURCES_JSON` names, for each UI source, the hosts that forward its
+sign-in records. Where every listed host is an IP address, the collector asks Loki
+only for lines those hosts sent. A line from any other sender, or one that is not a
+valid sign-in record, is dropped and counted: the collector logs the number, reports
+the source as `degraded` with the count for 15 minutes after the last such line, and
+goes on reading. It no longer waits at that line.
+
 ### UniFi gateway streams in Loki
 
 One `LOKI_QUERY` feeds `netflow`, `unifi_dns` and `unifi_ids`, so it should select

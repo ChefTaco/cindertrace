@@ -1,6 +1,8 @@
 import { collectHiveSecurity, hiveTokenProvider } from "./hive.js";
 import {
-  parseUiSecurity,
+  readUiSecurityPage,
+  UiDropLedger,
+  uiSecurityQuery,
   uiWindowStart,
   uiApplications,
   type UiSources,
@@ -553,11 +555,10 @@ const uiSources: UiSources = JSON.parse(
 const enabledUiSources = [...new Set(Object.values(uiApplications))].filter(
   (source) => Array.isArray(uiSources[source]) && uiSources[source]!.length > 0,
 );
-const uiLogApplications = Object.entries(uiApplications)
-  .filter(([, source]) => enabledUiSources.includes(source))
-  .map(([application]) => application)
-  .join("|");
-async function pollUiSecurity(): Promise<void> {
+const uiQuery = uiSecurityQuery(uiSources);
+const uiDrops = new UiDropLedger();
+let uiDropsAtBoundary: ReadonlySet<string> = new Set();
+async function pollUiSecurity(): Promise<PollNotes> {
   const base = lokiEnvironment("URL")?.replace(/\/$/u, "");
   const credential = process.env["LOKI_READ_TOKEN"];
   if (!base?.startsWith("https://") || !credential)
@@ -570,7 +571,7 @@ async function pollUiSecurity(): Promise<void> {
   // Inclusive replay keeps same-timestamp boundaries complete; event UUIDs deduplicate.
   const entries = await fetchCompleteLokiWindow(
     base,
-    `{job="syslog",syslog_app=~"${uiLogApplications}"}`,
+    uiQuery,
     start,
     end,
     1000,
@@ -585,15 +586,29 @@ async function pollUiSecurity(): Promise<void> {
       return parseBoundedJson(body, "UI audit Loki");
     },
   );
-  // Parse the whole page before enqueueing; malformed trusted input holds the cursor.
-  const events = entries.map((entry) =>
-    parseUiSecurity(entry.line, entry.labels, uiSources),
-  );
-  for (const event of events)
+  // Parse the whole page before enqueueing. A line that is not an acceptable record is
+  // dropped and counted and the cursor moves past it: holding the cursor on it would
+  // stop every later sign-in record from being read for as long as Loki keeps the line.
+  const page = readUiSecurityPage(entries, uiSources, uiDropsAtBoundary);
+  if (entries.length) uiDropsAtBoundary = page.boundaryDropped;
+  const droppedNow = Object.values(page.dropped).reduce((sum, count) => sum + count, 0);
+  if (droppedNow > 0) {
+    uiDrops.record(page.dropped);
+    console.error(
+      `UI audit: dropped ${droppedNow} line${droppedNow === 1 ? "" : "s"} from an unexpected sender or with an invalid record`,
+    );
+  }
+  for (const event of page.events)
     if (!enqueue(event)) throw Error("UI audit queue full; checkpoint held");
   if (entries.length)
     for (const source of enabledUiSources)
       cursors.set(source, entries.at(-1)!.timestampNs.toString());
+  const notes: PollNotes = {};
+  for (const source of enabledUiSources) {
+    const note = uiDrops.note(source);
+    if (note) notes[source] = note;
+  }
+  return notes;
 }
 
 function followDnsLog(path: string): void {
@@ -628,13 +643,15 @@ setInterval(() => {
     );
   });
 }, 2_000);
+/** A poll that worked may still name sources that are degraded, with the reason. */
+type PollNotes = Partial<Record<SecurityFusionSource, string>> | void;
 function runPoll(
   label: string,
   sources: SecurityFusionSource[],
-  poll: () => Promise<void>,
+  poll: () => Promise<PollNotes>,
 ): Promise<void> {
   return poll()
-    .then(() => {
+    .then((notes) => {
       const now = new Date();
       for (const source of sources) {
         const quiet = quietSourceError(
@@ -644,7 +661,8 @@ function runPoll(
           now,
           quietPolicy,
         );
-        if (quiet) setSourceStatus(source, "degraded", quiet);
+        const degraded = notes?.[source] ?? quiet;
+        if (degraded) setSourceStatus(source, "degraded", degraded);
         else setSourceStatus(source, "healthy");
       }
     })
