@@ -188,6 +188,8 @@ export class BoundedSecurityEventQueue {
   readonly #items: SecurityFusionEvent[] = [];
   readonly #queued = new Map<string, SecurityFusionEvent>();
   readonly #seen = new Map<string, true>();
+  /** Queued events that count toward a budget of their own (datagram inputs). */
+  readonly #budgeted = new Set<string>();
 
   public constructor(
     readonly maxEvents: number,
@@ -202,7 +204,11 @@ export class BoundedSecurityEventQueue {
     return this.#items.length;
   }
 
-  public enqueue(event: SecurityFusionEvent): QueueResult {
+  /**
+   * With `budget`, the event is one of a class that may hold at most that many places
+   * at a time, so an input anyone can send to cannot fill the queue for the others.
+   */
+  public enqueue(event: SecurityFusionEvent, budget?: number): QueueResult {
     const existing = this.#queued.get(event.eventId);
     if (existing) {
       const count = Number(existing.attributes["observationCount"] ?? 1) + 1;
@@ -211,6 +217,10 @@ export class BoundedSecurityEventQueue {
     }
     if (this.#seen.has(event.eventId)) return "seen";
     if (this.#items.length >= this.maxEvents) return "full";
+    if (budget !== undefined) {
+      if (this.#budgeted.size >= budget) return "full";
+      this.#budgeted.add(event.eventId);
+    }
     this.#items.push(event);
     this.#queued.set(event.eventId, event);
     this.#remember(event.eventId);
@@ -228,7 +238,10 @@ export class BoundedSecurityEventQueue {
       count++;
     }
     const events = this.#items.splice(0, count);
-    for (const event of events) this.#queued.delete(event.eventId);
+    for (const event of events) {
+      this.#queued.delete(event.eventId);
+      this.#budgeted.delete(event.eventId);
+    }
     return events;
   }
 
@@ -244,6 +257,7 @@ export class BoundedSecurityEventQueue {
       const displaced = this.#items.pop();
       if (!displaced) break;
       this.#queued.delete(displaced.eventId);
+      this.#budgeted.delete(displaced.eventId);
       dropped.push(displaced);
     }
     this.#items.unshift(...restore);

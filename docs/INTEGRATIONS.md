@@ -9,8 +9,28 @@ Set `CINDERTRACE_API_URL` to the HTTPS API origin and configure collector-specif
 it does not require a Magnus relay. Existing `CONTROL_API_URL` installations may
 use that name as a compatibility alias for the Cindertrace API URL.
 
-UDP input requires `SECURITY_FUSION_UDP_ENABLED=true`; configure an appropriate
-bind address and network policy. Tailscale local polling requires
+UDP input (syslog CEF on `UNIFI_CEF_PORT`, NetFlow on `NETFLOW_PORT`) requires
+`SECURITY_FUSION_UDP_ENABLED=true`. A datagram carries no credential, so the collector
+decides by sender address:
+
+- `SECURITY_FUSION_BIND` is the listening address, `127.0.0.1` unless set. Bound to
+  loopback, only loopback senders are accepted.
+- Bound to any other address, `SECURITY_FUSION_UDP_SENDERS` is required: a comma- or
+  space-separated list of the IP addresses and CIDR ranges allowed to send (your
+  gateway and flow exporters), for example `192.0.2.1, 198.51.100.0/28`. The collector
+  refuses to start without it, or with an entry that is not an address or range. In a
+  container, list the address the collector sees the datagrams arrive from, which can
+  be the container network's gateway rather than the device.
+- Datagrams from any other sender are discarded before they are parsed; the collector
+  logs the running count at most once a minute for each port.
+- Events from datagrams may hold at most `SECURITY_FUSION_UDP_QUEUE_MAX_EVENTS` places
+  in the collector queue at a time (default: a quarter of
+  `SECURITY_FUSION_QUEUE_MAX_EVENTS`), so a flood of datagrams cannot take the places
+  the polled sources need. Past that, datagram events are dropped and the source
+  reports an error.
+
+Sender addresses of UDP datagrams can be forged on a network that does not filter
+them, so keep these ports on a management network as well. Tailscale local polling requires
 `TAILSCALE_LOCAL_ENABLED=true`; API polling requires its token and tailnet.
 Network collection through Loki requires `LOKI_URL`, an explicit `LOKI_QUERY`
 selecting the configured source stream, and its dedicated read credential. UI

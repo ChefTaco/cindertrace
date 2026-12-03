@@ -9,7 +9,6 @@ import {
 } from "./ui-security.js";
 import { createHmac, randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
-import { createSocket } from "node:dgram";
 import {
   createReadStream,
   existsSync,
@@ -49,6 +48,7 @@ import {
   ingestRejection,
 } from "./runtime-security.js";
 import { fetchCompleteLokiWindow } from "./loki-query.js";
+import { listenUdp, readUdpListenerConfig } from "./udp-listener.js";
 import {
   OathweaveTokenCache,
   pollAuditSource,
@@ -56,6 +56,7 @@ import {
 } from "./audit-export.js";
 
 const runtimeConfig = readSecurityCollectorRuntimeConfig();
+const udpConfig = readUdpListenerConfig(process.env, runtimeConfig.maxQueueEvents);
 const collectorStartedAt = new Date();
 const quietPolicy = readQuietSourcePolicy(
   process.env,
@@ -108,7 +109,10 @@ function setSourceStatus(
   });
 }
 
-function enqueue(event: SecurityFusionEvent | null): boolean {
+function enqueue(
+  event: SecurityFusionEvent | null,
+  datagramBudget?: number,
+): boolean {
   if (!event) return true;
   const rejection = ingestRejection(event);
   if (rejection) {
@@ -121,12 +125,14 @@ function enqueue(event: SecurityFusionEvent | null): boolean {
     !currentHealth?.lastEventAt || event.observedAt > currentHealth.lastEventAt
       ? event.observedAt
       : currentHealth.lastEventAt;
-  const result = queue.enqueue(event);
+  const result = queue.enqueue(event, datagramBudget);
   if (result === "full") {
     setSourceStatus(
       event.source,
       "error",
-      `collector queue reached its ${runtimeConfig.maxQueueEvents} event limit; event dropped`,
+      datagramBudget !== undefined && queue.size < runtimeConfig.maxQueueEvents
+        ? `UDP input reached its ${datagramBudget} queued event limit; event dropped`
+        : `collector queue reached its ${runtimeConfig.maxQueueEvents} event limit; event dropped`,
     );
     return false;
   }
@@ -324,11 +330,18 @@ function udp(
   port: number,
   parser: (buffer: Buffer, address: string) => SecurityFusionEvent | null,
 ): void {
-  const socket = createSocket("udp4");
-  socket.on("message", (message, remote) =>
-    enqueue(parser(message, remote.address)),
-  );
-  socket.bind(port, process.env["SECURITY_FUSION_BIND"] ?? "127.0.0.1");
+  listenUdp({
+    port,
+    config: udpConfig,
+    // Datagram events have a queue budget of their own, so a flood of them cannot
+    // take the places polled sources need.
+    onDatagram: (message, address) =>
+      enqueue(parser(message, address), udpConfig.maxQueuedEvents),
+    onRefused: (total) =>
+      console.error(
+        `UDP port ${port}: ${total} datagram${total === 1 ? "" : "s"} discarded from senders outside SECURITY_FUSION_UDP_SENDERS`,
+      ),
+  });
 }
 
 async function pollJson(
@@ -627,7 +640,7 @@ function followDnsLog(path: string): void {
 }
 
 // Loki polling needs no UDP listener when syslog terminates at an external collector.
-if (process.env["SECURITY_FUSION_UDP_ENABLED"] === "true") {
+if (udpConfig.enabled) {
   udp(Number(process.env["UNIFI_CEF_PORT"] ?? 5514), (buffer) =>
     parseCef(buffer.toString("utf8")),
   );
