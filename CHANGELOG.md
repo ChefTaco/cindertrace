@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-03
+
 ### Security
 
 - Local sign-in limits can no longer be used to keep an account out. Before, every sign-in attempt counted against the account before the password was checked: eleven attempts in 15 minutes on a known user name, from anywhere, made the API refuse that account's correct password, and a few slow connections could hold every sign-in place while they waited. Now only failed sign-ins count. A client address is refused after 5 failures for one account or 20 in all, as before; failures from other addresses only add a wait of at most 2 seconds to that account's sign-ins and never refuse them. A waiting sign-in no longer holds a place, one address can have two passwords checked at a time (eight in all), and `POST /api/v1/auth/local/login` has its own limit of 30 requests a minute for each client address, which answers `503` when Redis is unavailable. A request for the authenticator code (password right, no code sent yet) is not a failure. See [failed sign-in limits](docs/BROWSER_AUTH.md#failed-sign-in-limits).
@@ -17,6 +19,8 @@
 - UDP inputs: if `SECURITY_FUSION_UDP_ENABLED=true` and `SECURITY_FUSION_BIND` is not a loopback address, add `SECURITY_FUSION_UDP_SENDERS` with the addresses of your gateway and flow exporters before upgrading, or the collector will not start. Installations with UDP input off (the default) or bound to loopback need no change.
 - Collector secrets: if you wrote a collector secret by hand and it is shorter than 32 characters, replace it on both sides before upgrading. With ingestion on, the API does not start with a shorter one.
 - Chat notifications: the title and summary lines of a case notification are now wrapped in backticks. Anything that reads those two lines from the channel should strip them.
+
+No database migration is required.
 
 ## [0.12.2] - 2026-12-02
 
