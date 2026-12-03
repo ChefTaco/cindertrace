@@ -81,6 +81,12 @@ function sources(value: unknown): SecurityFusionSource[] {
   return [...new Set(parsed.data)];
 }
 
+/**
+ * The shortest secret a collector may sign with: the length the collector itself has
+ * always required, and half of what `npm run init` and the suite installer generate.
+ */
+export const MIN_COLLECTOR_SECRET_LENGTH = 32;
+
 export function configuredCollectorCredentials(
   env: NodeJS.ProcessEnv = process.env,
 ): Map<string, CollectorCredential> {
@@ -107,10 +113,10 @@ export function configuredCollectorCredentials(
         !config ||
         typeof config !== "object" ||
         typeof config["secret"] !== "string" ||
-        config["secret"].length < 16
+        config["secret"].length < MIN_COLLECTOR_SECRET_LENGTH
       ) {
         throw new Error(
-          `collector ${collectorId} must have a secret of at least 16 characters`,
+          `collector ${collectorId} must have a secret of at least ${MIN_COLLECTOR_SECRET_LENGTH} characters`,
         );
       }
       credentials.set(collectorId, {
@@ -138,9 +144,11 @@ export function configuredCollectorCredentials(
       env["SECURITY_FUSION_COLLECTOR_ID"] ?? "magnus-security-collector";
     if (
       !/^[a-zA-Z0-9._:-]{1,160}$/u.test(collectorId) ||
-      legacySecret.length < 16
+      legacySecret.length < MIN_COLLECTOR_SECRET_LENGTH
     ) {
-      throw new Error("legacy collector ID or credential is invalid");
+      throw new Error(
+        `legacy collector ID is invalid or SECURITY_FUSION_INGEST_SECRET is shorter than ${MIN_COLLECTOR_SECRET_LENGTH} characters`,
+      );
     }
     if (!credentials.has(collectorId)) {
       credentials.set(collectorId, {
