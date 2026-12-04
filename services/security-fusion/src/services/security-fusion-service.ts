@@ -1117,6 +1117,12 @@ export async function preserveEvidence(
   }
 }
 
+const RETENTION_BATCH_SIZE = 250;
+
+const evidenceDeletionSelect = {
+  id: true, caseId: true, sha256: true, storagePath: true, byteSize: true,
+} as const;
+
 type EvidenceForDeletion = {
   id: string;
   caseId: string;
@@ -1179,14 +1185,32 @@ async function deleteEvidenceWithReceipts(
     );
   }
   const head = await getDb().$transaction(async (tx) => {
-    await tx.securityFusionEvidence.deleteMany({
+    const deleted = await tx.securityFusionEvidence.deleteMany({
       where: { id: { in: evidenceRows.map((row) => row.id) } },
     });
+    if (deleted.count !== evidenceRows.length) throw new Error("Evidence retention batch changed during deletion");
     return appendDeletionReceipts(tx, receipts);
   });
   await exportReceiptChainHead(head);
   incMetric("securityFusionEvidenceDeleted", evidenceRows.length);
   return evidenceRows.length;
+}
+
+async function purgeEvidence(
+  where: { caseId: string } | { expiresAt: { lt: Date } },
+  reason: string,
+  deletedAt: Date,
+): Promise<{ count: number; bytes: number }> {
+  let count = 0;
+  let bytes = 0;
+  for (;;) {
+    const batch = await getDb().securityFusionEvidence.findMany({
+      where, select: evidenceDeletionSelect, orderBy: { id: "asc" }, take: RETENTION_BATCH_SIZE,
+    });
+    if (batch.length === 0) return { count, bytes };
+    count += await deleteEvidenceWithReceipts(batch, reason, deletedAt);
+    bytes += batch.reduce((sum, row) => sum + row.byteSize, 0);
+  }
 }
 
 async function deleteArchivedCase(
@@ -1195,41 +1219,24 @@ async function deleteArchivedCase(
   deletedAt: Date,
 ): Promise<void> {
   const db = getDb();
-  const [evidence, oldActions, counts] = await Promise.all([
-    db.securityFusionEvidence.findMany({
-      where: { caseId },
-      select: {
-        id: true,
-        caseId: true,
-        sha256: true,
-        storagePath: true,
-        byteSize: true,
-      },
+  const counts = await Promise.all([
+    db.securityFusionCaseEvent.count({ where: { caseId } }),
+    db.securityFusionCaseEntity.count({ where: { caseId } }),
+    db.securityFusionCaseActivity.count({ where: { caseId } }),
+    db.securityFusionInvestigation.count({ where: { caseId } }),
+    db.securityFusionAction.count({ where: { caseId } }),
+    db.securityFusionCaseRelationship.count({
+      where: { OR: [{ fromCaseId: caseId }, { toCaseId: caseId }] },
     }),
-    db.securityFusionAction.findMany({
-      where: { caseId },
-      select: { id: true },
-    }),
-    Promise.all([
-      db.securityFusionCaseEvent.count({ where: { caseId } }),
-      db.securityFusionCaseEntity.count({ where: { caseId } }),
-      db.securityFusionCaseActivity.count({ where: { caseId } }),
-      db.securityFusionInvestigation.count({ where: { caseId } }),
-      db.securityFusionAction.count({ where: { caseId } }),
-      db.securityFusionCaseRelationship.count({
-        where: { OR: [{ fromCaseId: caseId }, { toCaseId: caseId }] },
-      }),
-      db.securityFusionAssurancePacket.count({ where: { caseId } }),
-    ]),
+    db.securityFusionAssurancePacket.count({ where: { caseId } }),
   ]);
-  await deleteEvidenceWithReceipts(evidence, "case_retention", deletedAt);
-  const actionIds = oldActions.map((row) => row.id);
+  const evidence = await purgeEvidence({ caseId }, "case_retention", deletedAt);
   const receipt = deletionReceiptData(
     "case",
     caseId,
     "archive_grace_expired",
     "deleted",
-    evidence.reduce((sum, row) => sum + row.byteSize, 0),
+    evidence.bytes,
     {
       archivedAt: archivedAt.toISOString(),
       childCounts: {
@@ -1240,7 +1247,7 @@ async function deleteArchivedCase(
         actions: counts[4],
         relationships: counts[5],
         assurancePackets: counts[6],
-        evidence: evidence.length,
+        evidence: evidence.count,
       },
     },
     deletedAt,
@@ -1250,10 +1257,10 @@ async function deleteArchivedCase(
       where: { OR: [{ fromCaseId: caseId }, { toCaseId: caseId }] },
     });
     await tx.securityFusionCaseActivity.deleteMany({ where: { caseId } });
-    const labRuns = await tx.securityFusionLabRun.findMany({ where: { caseId }, select: { id: true } });
-    const runIds = labRuns.map(row => row.id);
-    await tx.securityFusionLabSimulation.deleteMany({ where: { runId: { in: runIds } } });
-    await tx.securityFusionLabCheckpoint.deleteMany({ where: { runId: { in: runIds } } });
+    await tx.$executeRaw`DELETE FROM "security_fusion_lab_simulations"
+      WHERE "runId" IN (SELECT "id" FROM "security_fusion_lab_runs" WHERE "caseId" = ${caseId})`;
+    await tx.$executeRaw`DELETE FROM "security_fusion_lab_checkpoints"
+      WHERE "runId" IN (SELECT "id" FROM "security_fusion_lab_runs" WHERE "caseId" = ${caseId})`;
     await tx.securityFusionLabRun.deleteMany({ where: { caseId } });
     await tx.securityFusionInvestigation.deleteMany({ where: { caseId } });
     // Assurance packets hold case content and must not outlive the case.
@@ -1261,12 +1268,10 @@ async function deleteArchivedCase(
     await tx.securityFusionCaseEntity.deleteMany({ where: { caseId } });
     await tx.securityFusionCaseEvent.deleteMany({ where: { caseId } });
     await tx.securityFusionDelivery.deleteMany({ where: { caseId } });
-    await tx.securityFusionCommandOutbox.deleteMany({
-      where: { actionId: { in: actionIds } },
-    });
-    await tx.securityFusionActionApproval.deleteMany({
-      where: { actionId: { in: actionIds } },
-    });
+    await tx.$executeRaw`DELETE FROM "security_fusion_command_outbox"
+      WHERE "actionId" IN (SELECT "id" FROM "security_fusion_actions" WHERE "caseId" = ${caseId})`;
+    await tx.$executeRaw`DELETE FROM "security_fusion_action_approvals"
+      WHERE "actionId" IN (SELECT "id" FROM "security_fusion_actions" WHERE "caseId" = ${caseId})`;
     await tx.securityFusionAction.deleteMany({ where: { caseId } });
     await tx.securityFusionCase.delete({ where: { id: caseId } });
     return appendDeletionReceipts(tx, [receipt]);
@@ -1279,75 +1284,84 @@ async function compactOverfullSecurityFusionCases(
   compactedAt: Date,
 ): Promise<number> {
   const db = getDb();
-  const overfullCases = await db.$queryRaw<
-    Array<{ caseId: string; count: number }>
-  >`
-    SELECT "caseId", COUNT(*)::int AS count
-    FROM "security_fusion_case_events"
-    GROUP BY "caseId"
-    HAVING COUNT(*) > ${SECURITY_FUSION_RETENTION_POLICY.maxCaseEvents}
-  `;
   let truncated = 0;
-  for (const caseRow of overfullCases) {
-    const excessLinks = await db.$queryRaw<
-      Array<{ id: string; eventId: string }>
-    >`
-      SELECT ce."id", ce."eventId"
-      FROM "security_fusion_case_events" ce
-      JOIN "security_fusion_events" e ON e."id" = ce."eventId"
-      WHERE ce."caseId" = ${caseRow.caseId}
-      ORDER BY e."observedAt" DESC, ce."id" DESC
-      OFFSET ${SECURITY_FUSION_RETENTION_POLICY.maxCaseEvents}
+  let after: string | null = null;
+  for (;;) {
+    const overfullCases: Array<{ caseId: string }> = await db.$queryRaw`
+      SELECT "caseId"
+      FROM "security_fusion_case_events"
+      WHERE (${after}::text IS NULL OR "caseId" > ${after})
+      GROUP BY "caseId"
+      HAVING COUNT(*) > ${SECURITY_FUSION_RETENTION_POLICY.maxCaseEvents}
+      ORDER BY "caseId"
+      LIMIT ${RETENTION_BATCH_SIZE}
     `;
-    if (excessLinks.length === 0) continue;
-    const excessActivity = await db.$queryRaw<Array<{ id: string }>>`
-      SELECT "id"
-      FROM "security_fusion_case_activity"
-      WHERE "caseId" = ${caseRow.caseId}
-        AND "kind" = 'evidence.merged'
-      ORDER BY "createdAt" ASC, "id" ASC
-      LIMIT ${excessLinks.length}
-    `;
-    const linkIds = excessLinks.map((row) => row.id);
-    const activityIds = excessActivity.map((row) => row.id);
-    const receipt = deletionReceiptData(
-      "case_evidence_links",
-      `${caseRow.caseId}:${linkIds.sort().join(":")}`,
-      "per_case_ceiling_compaction",
-      "truncated",
-      0,
-      {
-        caseIdHash: sha256(caseRow.caseId),
-        linksDeleted: linkIds.length,
-        activitiesDeleted: activityIds.length,
-        retainedCeiling: SECURITY_FUSION_RETENTION_POLICY.maxCaseEvents,
-      },
-      compactedAt,
-    );
-    const head = await db.$transaction(async (tx) => {
-      await tx.securityFusionCaseActivity.deleteMany({
-        where: { id: { in: activityIds } },
-      });
-      await tx.securityFusionCaseEvent.deleteMany({
-        where: { id: { in: linkIds } },
-      });
-      await tx.securityFusionCase.update({
-        where: { id: caseRow.caseId },
-        data: {
-          evidenceAcceptedCount: SECURITY_FUSION_RETENTION_POLICY.maxCaseEvents,
-          evidenceTruncatedCount: { increment: linkIds.length },
-        },
-      });
-      return appendDeletionReceipts(tx, [receipt]);
-    });
-    await exportReceiptChainHead(head);
-    truncated += linkIds.length;
+    for (const caseRow of overfullCases) {
+      for (;;) {
+        const excessLinks = await db.$queryRaw<
+          Array<{ id: string; eventId: string }>
+        >`
+          SELECT ce."id", ce."eventId"
+          FROM "security_fusion_case_events" ce
+          JOIN "security_fusion_events" e ON e."id" = ce."eventId"
+          WHERE ce."caseId" = ${caseRow.caseId}
+          ORDER BY e."observedAt" DESC, ce."id" DESC
+          LIMIT ${RETENTION_BATCH_SIZE}
+          OFFSET ${SECURITY_FUSION_RETENTION_POLICY.maxCaseEvents}
+        `;
+        if (excessLinks.length === 0) break;
+        const excessActivity = await db.$queryRaw<Array<{ id: string }>>`
+          SELECT "id"
+          FROM "security_fusion_case_activity"
+          WHERE "caseId" = ${caseRow.caseId}
+            AND "kind" = 'evidence.merged'
+          ORDER BY "createdAt" ASC, "id" ASC
+          LIMIT ${excessLinks.length}
+        `;
+        const linkIds = excessLinks.map((row) => row.id);
+        const activityIds = excessActivity.map((row) => row.id);
+        const receipt = deletionReceiptData(
+          "case_evidence_links",
+          `${caseRow.caseId}:${linkIds.sort().join(":")}`,
+          "per_case_ceiling_compaction",
+          "truncated",
+          0,
+          {
+            caseIdHash: sha256(caseRow.caseId),
+            linksDeleted: linkIds.length,
+            activitiesDeleted: activityIds.length,
+            retainedCeiling: SECURITY_FUSION_RETENTION_POLICY.maxCaseEvents,
+          },
+          compactedAt,
+        );
+        const head = await db.$transaction(async (tx) => {
+          await tx.securityFusionCaseActivity.deleteMany({
+            where: { id: { in: activityIds } },
+          });
+          await tx.securityFusionCaseEvent.deleteMany({
+            where: { id: { in: linkIds } },
+          });
+          await tx.securityFusionCase.update({
+            where: { id: caseRow.caseId },
+            data: {
+              evidenceAcceptedCount: SECURITY_FUSION_RETENTION_POLICY.maxCaseEvents,
+              evidenceTruncatedCount: { increment: linkIds.length },
+            },
+          });
+          return appendDeletionReceipts(tx, [receipt]);
+        });
+        await exportReceiptChainHead(head);
+        truncated += linkIds.length;
+      }
+    }
+    if (overfullCases.length < RETENTION_BATCH_SIZE) break;
+    after = overfullCases.at(-1)!.caseId;
   }
   incMetric("securityFusionEvidenceTruncated", truncated);
   return truncated;
 }
 
-export async function purgeSecurityFusion(now = new Date()): Promise<{
+async function runRetention(now: Date): Promise<{
   events: number;
   evidence: number;
   truncatedEvidence: number;
@@ -1372,86 +1386,75 @@ export async function purgeSecurityFusion(now = new Date()): Promise<{
     now.getTime() -
       SECURITY_FUSION_RETENTION_POLICY.deletionReceiptDays * 24 * 60 * 60_000,
   );
-  const [oldEvents, expiredEvidence, casesToDelete] = await Promise.all([
-    getDb().securityFusionEvent.findMany({
-      where: { ingestedAt: { lt: eventCutoff } },
-      select: { id: true },
-    }),
-    getDb().securityFusionEvidence.findMany({
-      where: { expiresAt: { lt: now } },
-      select: {
-        id: true,
-        caseId: true,
-        sha256: true,
-        storagePath: true,
-        byteSize: true,
-      },
-    }),
-    getDb().securityFusionCase.findMany({
-      where: { archivedAt: { lt: caseDeleteCutoff } },
-      select: { id: true, archivedAt: true },
-    }),
-  ]);
+  const db = getDb();
   const truncatedEvidence = await compactOverfullSecurityFusionCases(now);
-  const evidenceDeleted = await deleteEvidenceWithReceipts(
-    expiredEvidence,
-    "evidence_retention",
-    now,
-  );
-  for (const caseRow of casesToDelete) {
-    if (caseRow.archivedAt)
-      await deleteArchivedCase(caseRow.id, caseRow.archivedAt, now);
+  const evidence = await purgeEvidence({ expiresAt: { lt: now } }, "evidence_retention", now);
+  let deletedCases = 0;
+  let caseCursor: string | undefined;
+  for (;;) {
+    const batch = await db.securityFusionCase.findMany({
+      where: { archivedAt: { lt: caseDeleteCutoff }, ...(caseCursor ? { id: { gt: caseCursor } } : {}) },
+      select: { id: true, archivedAt: true }, orderBy: { id: "asc" }, take: RETENTION_BATCH_SIZE,
+    });
+    for (const row of batch) {
+      if (!row.archivedAt) continue;
+      await deleteArchivedCase(row.id, row.archivedAt, now);
+      deletedCases++;
+    }
+    if (batch.length < RETENTION_BATCH_SIZE) break;
+    caseCursor = batch.at(-1)!.id;
   }
-  const eventIds = oldEvents.map((row) => row.id);
-  const eventReceipt =
-    eventIds.length === 0
-      ? null
-      : deletionReceiptData(
-          "event_batch",
-          eventIds.sort().join(":"),
-          "event_retention",
-          "deleted",
-          0,
-          { count: eventIds.length, cutoff: eventCutoff.toISOString() },
-          now,
-        );
-  const archiveResult = await getDb().securityFusionCase.updateMany({
-    where: { archivedAt: null, lastSeenAt: { lt: caseArchiveCutoff } },
-    data: { archivedAt: now },
-  });
-  incMetric("securityFusionCasesArchived", archiveResult.count);
-  const transactionResult = await getDb().$transaction(async (tx) => {
-    await tx.securityFusionCaseEvent.deleteMany({
-      where: { eventId: { in: eventIds } },
+  let archivedCases = 0;
+  for (;;) {
+    const result = await db.securityFusionCase.updateMany({
+      where: { archivedAt: null, lastSeenAt: { lt: caseArchiveCutoff } },
+      data: { archivedAt: now },
+      limit: RETENTION_BATCH_SIZE,
     });
-    await tx.securityFusionEventEntity.deleteMany({
-      where: { eventId: { in: eventIds } },
-    });
-    await tx.securityFusionEvent.deleteMany({
-      where: { id: { in: eventIds } },
-    });
-    await tx.securityFusionNonce.deleteMany({
-      where: { expiresAt: { lt: now } },
-    });
-    const receiptDeletionResult =
-      await tx.securityFusionDeletionReceipt.deleteMany({
-        where: { deletedAt: { lt: receiptCutoff } },
+    archivedCases += result.count;
+    incMetric("securityFusionCasesArchived", result.count);
+    if (result.count < RETENTION_BATCH_SIZE) break;
+  }
+
+  let events = 0;
+  for (;;) {
+    const batch = await db.$transaction(async (tx) => {
+      const rows = await tx.securityFusionEvent.findMany({
+        where: { ingestedAt: { lt: eventCutoff } }, select: { id: true },
+        orderBy: { id: "asc" }, take: RETENTION_BATCH_SIZE,
       });
-    const head = await appendDeletionReceipts(
-      tx,
-      eventReceipt ? [eventReceipt] : [],
-    );
-    return { receiptDeletionResult, head };
-  });
-  await exportReceiptChainHead(transactionResult.head);
-  return {
-    events: eventIds.length,
-    evidence: evidenceDeleted,
-    truncatedEvidence,
-    archivedCases: archiveResult.count,
-    deletedCases: casesToDelete.length,
-    receipts: transactionResult.receiptDeletionResult.count,
-  };
+      const ids = rows.map((row) => row.id).sort();
+      if (ids.length === 0) return null;
+      await tx.securityFusionCaseEvent.deleteMany({ where: { eventId: { in: ids } } });
+      await tx.securityFusionEventEntity.deleteMany({ where: { eventId: { in: ids } } });
+      const deleted = await tx.securityFusionEvent.deleteMany({ where: { id: { in: ids } } });
+      if (deleted.count !== ids.length) throw new Error("Event retention batch changed during deletion");
+      const head = await appendDeletionReceipts(tx, [deletionReceiptData(
+        "event_batch", ids.join(":"), "event_retention", "deleted", 0,
+        { count: deleted.count, cutoff: eventCutoff.toISOString() }, now,
+      )]);
+      return { count: deleted.count, head };
+    });
+    if (!batch) break;
+    events += batch.count;
+    await exportReceiptChainHead(batch.head);
+  }
+  let receipts = 0;
+  for (;;) {
+    const nonces = await db.securityFusionNonce.deleteMany({ where: { expiresAt: { lt: now } }, limit: RETENTION_BATCH_SIZE });
+    const expired = await db.securityFusionDeletionReceipt.deleteMany({ where: { deletedAt: { lt: receiptCutoff } }, limit: RETENTION_BATCH_SIZE });
+    receipts += expired.count;
+    if (nonces.count < RETENTION_BATCH_SIZE && expired.count < RETENTION_BATCH_SIZE) break;
+  }
+  if (events === 0) await exportReceiptChainHead();
+  return { events, evidence: evidence.count, truncatedEvidence, archivedCases, deletedCases, receipts };
+}
+
+let retentionRun: ReturnType<typeof runRetention> | undefined;
+
+export function purgeSecurityFusion(now = new Date()): ReturnType<typeof runRetention> {
+  retentionRun ??= runRetention(now).finally(() => { retentionRun = undefined; });
+  return retentionRun;
 }
 
 let retentionTimer: ReturnType<typeof setInterval> | null = null;
